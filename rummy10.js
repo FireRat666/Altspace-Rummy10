@@ -6,6 +6,16 @@
     const MAX_HAND_CARDS = 11; // Max is 11 (start with 10, draw 1)
     const TURN_DURATION = 180 * 1000;
     const DISCONNECT_TIMEOUT_MS = 45000;
+
+    // --- Times from other players ---
+    // Timestamps in the game state come from the clock of whoever wrote them, and players' clocks can
+    // be minutes apart. So a stored timestamp is never compared with this device's clock: its age is
+    // counted from when this device first saw it (as in UNO, Blackjack and HaH).
+    const firstSeen = new Map();
+    function ageOf(ts) {
+        if (!firstSeen.has(ts)) firstSeen.set(ts, Date.now());
+        return Date.now() - firstSeen.get(ts);
+    }
     // --- AI players ---
     // The host can add AI players (ids starting "ai-") before a game, and picks how well they play
     // (state.aiLevel). The host plays their turns, a step at a time. When the table is full and a
@@ -520,7 +530,7 @@
                 this.ui.muteBtn.text = this.isMuted ? "🔇" : "🔊";
             });
             this.ui.claimHostBtn = await createBtn(buttonsRow, "CLAIM HOST", "#e69900", () => {
-                if (!this.isHost()) this.updateState({ currentHostUid: scene.localUser.uid });
+                if (!this.isHost() && this.mayClaimHost(this.ui.claimHostBtn)) this.updateState({ currentHostUid: scene.localUser.uid });
             });
             this.ui.variationBtn = await createBtn(buttonsRow, "MODE: STANDARD", "#607D8B", () => {
                 if (this.isHost() && (!this.gameState || !this.gameState.gameStarted)) {
@@ -711,6 +721,21 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 }
                 return 0; // Maintain relative order for same type (e.g., multiple wilds)
             });
+        }
+
+        // CLAIM HOST only works when the current host has left the space, or for the space owner, so a
+        // passer-by can't take over a game in progress.
+        mayClaimHost(button) {
+            const host = this.gameState && this.gameState.currentHostUid;
+            const me = scene.localUser && String(scene.localUser.uid);
+            const owner = scene.space && scene.space.owner && String(scene.space.owner.uid);
+            if (!host || !(scene.users || {})[host] || (owner && owner === me)) return true;
+            if (button) {
+                const old = button.text;
+                button.text = "HOST IS HERE";
+                setTimeout(() => { button.text = old; }, 2000);
+            }
+            return false;
         }
 
         isHost() {
@@ -915,6 +940,8 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                         if (state.gameStarted && state.currentPlayerId === userId) {
                             this.nextTurn(state);
                         }
+                        // Their cards go under the discard pile, so they stay in the game.
+                        if (player.hand && player.hand.length) state.discardPile.unshift(...player.hand);
                         
                         delete state.players[userId];
                         
@@ -1012,9 +1039,10 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                         
                         const timedOutPlayer = state.players[data.timedOutPlayerId];
                         
-                        // Put their hand back into the discard pile so cards aren't lost
+                        // Put their hand back under the discard pile so cards aren't lost (on top, the next
+                        // player could pick up one of their cards instead of the real discard)
                         if (timedOutPlayer.hand && timedOutPlayer.hand.length > 0) {
-                            state.discardPile.push(...timedOutPlayer.hand);
+                            state.discardPile.unshift(...timedOutPlayer.hand);
                             timedOutPlayer.hand = [];
                         }
 
@@ -1672,10 +1700,10 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 const playerAtPos = Object.values(players).find(p => p.position === i);
 
                 if (playerAtPos && this.gameState.gameStarted && this.gameState.currentPlayerId === playerAtPos.id && this.gameState.turnStartTime) {
-                    const timeLeft = Math.max(0, Math.ceil((this.gameState.turnStartTime + this.gameState.turnDuration - Date.now()) / 1000));
+                    const timeLeft = Math.max(0, Math.ceil((this.gameState.turnDuration - ageOf(this.gameState.turnStartTime)) / 1000));
                     slice.timerText.text = `(${timeLeft}s)`;
                 } else if (playerAtPos && playerAtPos.isDisconnected && playerAtPos.disconnectTime) {
-                    const timeLeft = Math.max(0, Math.ceil((playerAtPos.disconnectTime + DISCONNECT_TIMEOUT_MS - Date.now()) / 1000));
+                    const timeLeft = Math.max(0, Math.ceil((DISCONNECT_TIMEOUT_MS - ageOf(playerAtPos.disconnectTime)) / 1000));
                     slice.timerText.text = `(Disc: ${timeLeft}s)`;
                 } else {
                     slice.timerText.text = "";
@@ -1718,7 +1746,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                     player.isDisconnected = true;
                     player.disconnectTime = now;
                     stateChanged = true;
-                } else if (player.isDisconnected && player.disconnectTime && (now - player.disconnectTime >= DISCONNECT_TIMEOUT_MS)) {
+                } else if (player.isDisconnected && player.disconnectTime && (ageOf(player.disconnectTime) >= DISCONNECT_TIMEOUT_MS)) {
                     this.log(`Player ${userId} grace period expired. Removing.`);
                     this.applyGameLogic(this.gameState, "timeout-player", userId, player.name, { timedOutPlayerId: userId, playSound: true });
                     stateChanged = true;
@@ -1727,7 +1755,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
 
             // Turn timer logic
             if (this.gameState.gameStarted && this.gameState.currentPlayerId && this.gameState.turnStartTime) {
-                const timeElapsed = now - this.gameState.turnStartTime;
+                const timeElapsed = ageOf(this.gameState.turnStartTime);
 
                 if (timeElapsed >= this.gameState.turnDuration) {
                     this.log(`Player ${this.gameState.currentPlayerId} timed out!`);
