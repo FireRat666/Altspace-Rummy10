@@ -7,6 +7,49 @@
     const TURN_DURATION = 180 * 1000;
     const DISCONNECT_TIMEOUT_MS = 45000;
 
+    // --- Host ---
+    // One person, the host, runs the timers, kicks and automatic steps. When the host leaves the
+    // space (or none is set), the next host is the connected player in the game with the lowest uid,
+    // or the lowest uid in the space when nobody is playing. Everyone works this out the same way, so
+    // only that person takes over and saves it. The host has to be gone for HOST_GRACE_MS first, and
+    // nobody takes over in their first HOST_GRACE_MS after loading, while the user list fills in.
+    const HOST_GRACE_MS = 5000;
+    // A host who isn't seated in the game while others are playing hands over to the seated player with
+    // the lowest uid after HOST_AWAY_MS (unless the host is the space owner or an admin). Players who go
+    // AFK at the table are removed by the game's own timers, so an AFK host ends up here too.
+    const HOST_AWAY_MS = 3 * 60 * 1000;
+    // After any host change, only the space owner and admins can use CLAIM HOST for this long.
+    const HOST_CLAIM_COOLDOWN_MS = 2 * 60 * 1000;
+    const isStaff = uid => {
+        if (!uid) return false;
+        const owner = scene.space && scene.space.owner && String(scene.space.owner.uid);
+        const u = (scene.localUser && String(scene.localUser.uid) === String(uid)) ? scene.localUser : (scene.users || {})[uid];
+        return String(uid) === owner || !!(u && u.isSpaceAdmin);
+    };
+    function hostFor(game) {
+        const users = scene.users || {};
+        const state = game.gameState;
+        const host = state && state.currentHostUid;
+        const now = Date.now();
+        const seated = Object.keys((state && state.players) || {}).filter(uid => users[uid]).sort();
+        // Local timers: when this host started, and since when they've been sitting out.
+        if (!game._hostWatch || game._hostWatch.uid !== host) game._hostWatch = { uid: host, since: now };
+        const out = !!host && seated.length > 0 && !seated.includes(host) && !isStaff(host);
+        if (!out) game._hostOut = null;
+        else if (!game._hostOut || game._hostOut.uid !== host) game._hostOut = { uid: host, since: now };
+        if (host && users[host]) {
+            game._hostGone = null;
+            if (game._hostOut && now - game._hostOut.since >= HOST_AWAY_MS) return seated[0];
+            return host;
+        }
+        if (host) {
+            if (!game._hostGone || game._hostGone.uid !== host) game._hostGone = { uid: host, since: now };
+            const loadedAt = game.readyTime || now;
+            if (now - game._hostGone.since < HOST_GRACE_MS || now - loadedAt < HOST_GRACE_MS) return host;
+        }
+        return seated[0] || Object.keys(users).sort()[0] || null;
+    }
+
     // --- Times from other players ---
     // Timestamps in the game state come from the clock of whoever wrote them, and players' clocks can
     // be minutes apart. So a stored timestamp is never compared with this device's clock: its age is
@@ -254,6 +297,7 @@
             scene.On("space-state-changed", this.onSpaceStateChanged.bind(this));
             scene.On("user-left", this.onSpaceUserLeft.bind(this));
             this.sync();
+            this.readyTime = Date.now();
 
             setInterval(() => this.tick(), 1000);
         }
@@ -723,16 +767,25 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             });
         }
 
-        // CLAIM HOST only works when the current host has left the space, or for the space owner, so a
-        // passer-by can't take over a game in progress.
+        // CLAIM HOST: the space owner and admins can always claim. Anyone else can claim when the host
+        // has left; or, once HOST_CLAIM_COOLDOWN_MS has passed since the last host change, when they're
+        // playing and the host isn't. (A host who sits out while others play also hands over on their
+        // own after HOST_AWAY_MS; see hostFor.)
         mayClaimHost(button) {
-            const host = this.gameState && this.gameState.currentHostUid;
+            const users = scene.users || {};
+            const state = this.gameState || {};
+            const host = state.currentHostUid;
             const me = scene.localUser && String(scene.localUser.uid);
-            const owner = scene.space && scene.space.owner && String(scene.space.owner.uid);
-            if (!host || !(scene.users || {})[host] || (owner && owner === me)) return true;
+            if (isStaff(me) || !host || !users[host]) return true;
+            const players = state.players || {};
+            let reason = null;
+            if (this._hostWatch && this._hostWatch.uid === host && Date.now() - this._hostWatch.since < HOST_CLAIM_COOLDOWN_MS) reason = "HOST JUST CHANGED";
+            else if (players[host]) reason = "HOST IS PLAYING";
+            else if (!players[me]) reason = "JOIN FIRST";
+            if (!reason) return true;
             if (button) {
                 const old = button.text;
-                button.text = "HOST IS HERE";
+                button.text = reason;
                 setTimeout(() => { button.text = old; }, 2000);
             }
             return false;
@@ -740,11 +793,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
 
         isHost() {
             if (!scene || !scene.localUser) return false;
-            if (!this.gameState || !this.gameState.currentHostUid) {
-                const uids = Object.keys(scene.users || {}).sort();
-                return uids.length > 0 && uids[0] === scene.localUser.uid;
-            }
-            return this.gameState.currentHostUid === scene.localUser.uid;
+            return hostFor(this) === scene.localUser.uid;
         }
 
         onSpaceStateChanged(e) {
@@ -754,6 +803,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
         }
 
         onSpaceUserLeft(e) {
+            if (!this.isHost()) return; // only the host saves it, so players don't overwrite each other
             const userId = e.detail.uid;
             if (this.gameState && this.gameState.players[userId]) {
                 const player = this.gameState.players[userId];
@@ -1720,11 +1770,10 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
         }
 
         driveHostLogic() {
-             if (!this.gameState.currentHostUid || !scene.users[this.gameState.currentHostUid]) {
-                const allUsers = Object.keys(scene.users || {}).sort();
-                if (allUsers.length > 0 && scene.users[allUsers[0]]) {
-                    this.updateState({ currentHostUid: allUsers[0] });
-                }
+            // We're running this, so we're the host (see hostFor). Save it if the old host left.
+            if (this.gameState.currentHostUid !== scene.localUser.uid) {
+                this.log(`Taking over as host from ${this.gameState.currentHostUid || 'nobody'}.`);
+                this.updateState({ currentHostUid: scene.localUser.uid });
             }
             
             const now = Date.now();
