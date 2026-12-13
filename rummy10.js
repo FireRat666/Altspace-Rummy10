@@ -885,6 +885,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 currentPlayerId: null,
                 gameStarted: false,
                 winner: null,
+                queue: [], // people waiting to sit down at the next game: [{ id, name }]
                 lastAction: null,
                 currentHostUid: null,
                 turnStartTime: null,
@@ -994,6 +995,15 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                         break;
                     }
                 }
+                    if (!player && state.gameStarted) {
+                        // A game is being played: wait in the queue and sit down when it ends.
+                        if (!state.queue) state.queue = [];
+                        const queued = state.queue.some(q => q.id === userId);
+                        if (!queued && Object.keys(state.players).length + state.queue.length < MAX_PLAYERS) {
+                            state.queue.push({ id: userId, name: userName });
+                            this.triggerSound(state, "join");
+                        }
+                    }
                     if (!player && !state.gameStarted) {
                         let availablePos = 0;
                         const usedPositions = Object.values(state.players).map(p => p.position);
@@ -1009,6 +1019,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                     }
                     break;
                 case "leave-game":
+                    if (state.queue) state.queue = state.queue.filter(q => q.id !== userId);
                     if (player) {
                         if (state.gameStarted && state.currentPlayerId === userId) {
                             this.nextTurn(state);
@@ -1142,8 +1153,26 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                     break;
             }
 
+            if (!state.gameStarted && state.queue && state.queue.length) this.seatQueue(state); // game over: the queue sits down
             state.lastAction = { action, userId, timestamp: Date.now() };
             return state;
+        }
+
+        // Seats everyone in the queue who is still in the space (the game has ended).
+        seatQueue(state) {
+            const queue = state.queue || [];
+            state.queue = [];
+            for (const q of queue) {
+                if (state.players[q.id] || !scene.users[q.id]) continue;
+                const used = Object.values(state.players).map(p => p.position);
+                let pos = 0;
+                while (used.includes(pos)) pos++;
+                if (pos >= MAX_PLAYERS) break;
+                state.players[q.id] = {
+                    id: q.id, name: q.name, hand: [], score: 0, position: pos,
+                    currentRound: 1, completedRoundThisHand: false, laidDownCards: [], skipped: false
+                };
+            }
         }
 
         checkHandEmpty(state, player) {
@@ -1593,8 +1622,12 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             const isMyTurn = this.gameState.currentPlayerId === localUid;
             const userIsHost = this.isHost();
 
-            this.ui.joinBtn.SetStyles({ display: isPlaying ? 'none' : 'flex' });
-            this.ui.leaveBtn.SetStyles({ display: isPlaying ? 'flex' : 'none' });
+            const queue = this.gameState.queue || [];
+            const isQueued = queue.some(q => q.id === localUid);
+            this.ui.joinBtn.SetStyles({ display: isPlaying || isQueued ? 'none' : 'flex' });
+            this.ui.joinBtn.text = this.gameState.gameStarted ? "JOIN NEXT GAME" : "JOIN GAME";
+            this.ui.leaveBtn.SetStyles({ display: isPlaying || isQueued ? 'flex' : 'none' });
+            this.ui.leaveBtn.text = isQueued ? "LEAVE QUEUE" : "LEAVE GAME";
             this.ui.claimHostBtn.SetStyles({ display: userIsHost ? 'none' : 'flex' });
             
             const numPlayers = Object.keys(players).length;
@@ -1616,7 +1649,8 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                     this.ui.dealBtn.SetStyles({ display: userIsHost ? 'flex' : 'none' });
                 }
             } else {
-                this.ui.statusLabel.SetStyles({ display: 'none' });
+                if (queue.length) this.ui.statusLabel.text = `Joining next game: ${queue.map(q => q.name).join(", ")}`;
+                this.ui.statusLabel.SetStyles({ display: queue.length ? 'flex' : 'none' });
                 this.ui.dealBtn.SetStyles({ display: 'none' });
                 this.ui.variationBtn.SetStyles({ display: 'none' });
             }
