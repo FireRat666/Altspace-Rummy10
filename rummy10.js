@@ -6,6 +6,15 @@
     const MAX_HAND_CARDS = 11; // Max is 11 (start with 10, draw 1)
     const TURN_DURATION = 180 * 1000;
     const DISCONNECT_TIMEOUT_MS = 45000;
+    // --- AI players ---
+    // The host can add AI players (ids starting "ai-") before a game, and picks how well they play
+    // (state.aiLevel). The host plays their turns, a step at a time. When the table is full and a
+    // person joins, they take an AI's seat straight away, hand, round and laid-down cards included.
+    //   easy: draws from the deck, lays down its round when it has it, discards at random
+    //   hard: takes the discard when it helps, keeps wilds and the cards that fit its round,
+    //         hits on laid-down groups, and aims its skips at whoever is closest to going out
+    const AI_PREFIX = 'ai-';
+    const isAIId = uid => typeof uid === 'string' && uid.startsWith(AI_PREFIX);
 
     const TURN_STATE = {
         AWAITING_DRAW: 'AWAITING_DRAW',
@@ -502,6 +511,10 @@
             this.ui.joinBtn = await createBtn(buttonsRow, "JOIN GAME", "#2196F3", () => this.sendAction("join-game"));
             this.ui.dealBtn = await createBtn(buttonsRow, "START GAME", "#4CAF50", () => this.sendAction("start-game"));
             this.ui.leaveBtn = await createBtn(buttonsRow, "LEAVE GAME", "#F44336", () => this.sendAction("leave-game"));
+            this.ui.addAIBtn = await createBtn(buttonsRow, "+ AI", "#6a1b9a", () => this.sendAction("add-ai", { at: Date.now() }));
+            this.ui.removeAIBtn = await createBtn(buttonsRow, "- AI", "#4a148c", () => this.sendAction("remove-ai", { at: Date.now() }));
+            this.ui.aiLevelBtn = await createBtn(buttonsRow, "AI: HARD", "#7b1fa2", () =>
+                this.sendAction("set-ai-level", { level: this.gameState && this.gameState.aiLevel === 'easy' ? 'hard' : 'easy' }));
             this.ui.muteBtn = await createBtn(buttonsRow, "🔊", "#607D8B", () => {
                 this.isMuted = !this.isMuted;
                 this.ui.muteBtn.text = this.isMuted ? "🔇" : "🔊";
@@ -816,8 +829,23 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                     updated.lastSound = { file: updated._triggerSound, ts: Date.now() };
                     delete updated._triggerSound;
                 }
+                // The last few actions' ids stay in the state, so we can tell whether ours landed even
+                // after someone else acted. Everyone writes the whole state, so two writes at the
+                // same moment can lose one; if ours was lost, apply it again to the newer state.
+                const actionId = Math.random().toString(36).slice(2, 9);
+                updated.recentActionIds = [...(updated.recentActionIds || []).slice(-9), actionId];
                 await scene.SetPublicSpaceProps({ [this.stateKey]: JSON.stringify(updated) });
                 this.sync();
+                const attempt = (data && data._attempt) || 0;
+                if (attempt < 4) {
+                    await new Promise(r => setTimeout(r, 400));
+                    const now = scene.spaceState.public[this.stateKey] || '';
+                    if (!now.includes(`"${actionId}"`)) {
+                        this.log(`Action ${action} was overwritten, sending again (attempt ${attempt + 1})`);
+                        await new Promise(r => setTimeout(r, 100 + Math.random() * 300));
+                        return this.sendAction(action, { ...data, _attempt: attempt + 1 }, senderUid);
+                    }
+                }
             }
         }
 
@@ -828,7 +856,46 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             const player = state.players[userId];
 
             switch (action) {
-                case "join-game":
+                case "set-ai-level":
+                    if (this.isHost() && ['easy', 'hard'].includes(data.level)) state.aiLevel = data.level;
+                    break;
+                case "add-ai":
+                    if (this.isHost() && (!state.gameStarted || state.winner) && Object.keys(state.players).length < MAX_PLAYERS) {
+                        const taken = new Set(Object.values(state.players).map(p => p.name));
+                        let n = 1;
+                        while (taken.has(`AI ${n}`)) n++;
+                        const usedPositions = Object.values(state.players).map(p => p.position);
+                        let pos = 0;
+                        while (usedPositions.includes(pos)) pos++;
+                        const id = AI_PREFIX + Math.random().toString(36).slice(2, 8);
+                        state.players[id] = {
+                            id, name: `AI ${n}`, ai: true, hand: [], score: 0, position: pos,
+                            currentRound: 1, completedRoundThisHand: false, laidDownCards: [], skipped: false
+                        };
+                        this.triggerSound(state, "join");
+                    }
+                    break;
+                case "remove-ai": {
+                    const ais = Object.keys(state.players).filter(isAIId);
+                    if (this.isHost() && ais.length) {
+                        state = this.applyGameLogic(state, "timeout-player", ais[ais.length - 1], "Host", { timedOutPlayerId: ais[ais.length - 1], playSound: true }) || state;
+                    }
+                    break;
+                }
+                case "join-game": {
+                    const aiSeat = Object.keys(state.players).find(isAIId);
+                    if (!player && aiSeat && Object.keys(state.players).length >= MAX_PLAYERS) {
+                        // Table full: take over an AI's seat, with its hand, round and laid-down cards.
+                        const ai = state.players[aiSeat];
+                        delete state.players[aiSeat];
+                        state.players[userId] = { ...ai, id: userId, name: userName };
+                        delete state.players[userId].ai;
+                        if (state.currentPlayerId === aiSeat) state.currentPlayerId = userId;
+                        if (state.winner === aiSeat) state.winner = userId;
+                        this.triggerSound(state, "join");
+                        break;
+                    }
+                }
                     if (!player && !state.gameStarted) {
                         let availablePos = 0;
                         const usedPositions = Object.values(state.players).map(p => p.position);
@@ -1429,6 +1496,12 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             this.ui.claimHostBtn.SetStyles({ display: userIsHost ? 'none' : 'flex' });
             
             const numPlayers = Object.keys(players).length;
+            const numAI = Object.keys(players).filter(isAIId).length;
+            const between = !this.gameState.gameStarted || !!this.gameState.winner;
+            this.ui.addAIBtn.SetStyles({ display: userIsHost && between && numPlayers < MAX_PLAYERS ? 'flex' : 'none' });
+            this.ui.removeAIBtn.SetStyles({ display: userIsHost && numAI > 0 ? 'flex' : 'none' });
+            this.ui.aiLevelBtn.text = this.gameState.aiLevel === 'easy' ? "AI: EASY" : "AI: HARD";
+            this.ui.aiLevelBtn.SetStyles({ display: userIsHost && numAI > 0 ? 'flex' : 'none' });
             if (!this.gameState.gameStarted) {
                 this.ui.variationBtn.SetStyles({ display: userIsHost ? 'flex' : 'none' });
                 this.ui.variationBtn.text = `MODE: ${this.gameState.gameVariation}`;
@@ -1632,6 +1705,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             // Handle disconnected players and automatic timeouts
             for (const userId in this.gameState.players) {
                 const player = this.gameState.players[userId];
+                if (isAIId(userId)) continue; // AI players never disconnect
                 const isPresent = !!scene.users[userId];
 
                 if (isPresent && player.isDisconnected) {
@@ -1662,11 +1736,101 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 }
             }
 
+            if (this.driveAI(this.gameState)) stateChanged = true;
+
             if (stateChanged) {
                 // We use an empty object because applyGameLogic already mutated this.gameState, 
                 // and updateState stringifies the whole this.gameState object.
                 this.updateState({});
             }
+        }
+
+        // How much `card` helps `hand` towards `roundId` (higher = keep it).
+        aiCardValue(card, hand, roundId) {
+            if (card.type === 'wild') return 100;
+            if (card.type === 'skip') return -10;
+            const reqs = (ROUNDS.find(r => r.id === roundId) || {}).reqs || [];
+            const others = hand.filter(c => c !== card && c.id !== card.id && c.type === 'number');
+            const v = parseInt(card.value, 10);
+            let score = 0;
+            for (const req of reqs) {
+                if (req.type === 'set') score += others.filter(c => c.value === card.value).length * 10;
+                if (req.type === 'color') score += others.filter(c => c.color === card.color).length * 4;
+                if (req.type === 'run') {
+                    if (others.some(c => c.value === card.value)) score -= 4; // a second copy is no use in a run
+                    score += new Set(others.filter(c => { const d = Math.abs(parseInt(c.value, 10) - v); return d >= 1 && d < req.count; }).map(c => c.value)).size * 3;
+                }
+            }
+            return score;
+        }
+
+        // Host: plays one step of an AI player's turn, a moment after the last. True if the state changed.
+        driveAI(state) {
+            if (!state.gameStarted || state.winner) return false;
+            const aiId = state.currentPlayerId;
+            const me = state.players[aiId];
+            if (!isAIId(aiId) || !me) { this._aiStep = null; return false; }
+            const key = `${aiId}|${state.turnState}|${me.hand.length}|${state.discardPile.length}`;
+            if (!this._aiStep || this._aiStep.key !== key) this._aiStep = { key, at: Date.now() + 1000 + Math.random() * 1000 };
+            if (Date.now() < this._aiStep.at) return false;
+            this._aiStep = null;
+
+            const hard = state.aiLevel !== 'easy';
+            const act = (action, data = {}) => !!this.applyGameLogic(state, action, aiId, me.name, data);
+            const top = state.discardPile[state.discardPile.length - 1];
+
+            if (state.turnState === TURN_STATE.AWAITING_DRAW) {
+                if (top && top.type !== 'skip') {
+                    let take = top.type === 'wild';
+                    if (hard && !take && !me.completedRoundThisHand) {
+                        const worst = Math.min(...me.hand.map(c => this.aiCardValue(c, me.hand, me.currentRound)));
+                        take = !!this.findValidRoundCombination([...me.hand, top], me.currentRound) ||
+                            this.aiCardValue(top, me.hand, me.currentRound) > worst + 5;
+                    }
+                    if (take) return act("draw-discard");
+                }
+                return act("draw-deck");
+            }
+            if (state.turnState !== TURN_STATE.AWAITING_PLAY_OR_DISCARD) return false;
+
+            // Lay down the round as soon as it can.
+            if (!me.completedRoundThisHand) {
+                const combo = this.findValidRoundCombination(me.hand, me.currentRound);
+                if (combo) return act("lay-down-round", { cardIds: combo.flat().map(c => c.id) });
+            } else {
+                // Then play off cards on any laid-down group they fit (keeping one to discard).
+                for (const card of me.hand) {
+                    if (card.type === 'skip' || me.hand.length <= 1) continue;
+                    for (const target of Object.values(state.players)) {
+                        if (!target.completedRoundThisHand) continue;
+                        for (let g = 0; g < (target.laidDownCards || []).length; g++) {
+                            if (this.validateHit(card, target.laidDownCards, g, target.currentRound)) {
+                                return act("hit", { cardId: card.id, targetPlayerId: target.id, targetGroupIndex: g });
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Discard: a skip first (at whoever is closest to going out), else the least useful card.
+            let card;
+            const skip = me.hand.find(c => c.type === 'skip');
+            if (skip && hard) card = skip;
+            else if (!hard) {
+                const nonWild = me.hand.filter(c => c.type !== 'wild');
+                card = (nonWild.length ? nonWild : me.hand)[Math.floor(Math.random() * (nonWild.length || me.hand.length))];
+            } else {
+                card = me.hand.reduce((a, b) => this.aiCardValue(b, me.hand, me.currentRound) < this.aiCardValue(a, me.hand, me.currentRound) ? b : a);
+            }
+            const data = { cardId: card.id };
+            if (card.type === 'skip') {
+                const others = Object.values(state.players).filter(p => p.id !== aiId && !p.skipped);
+                if (others.length) {
+                    others.sort((a, b) => (b.completedRoundThisHand - a.completedRoundThisHand) || (a.hand.length - b.hand.length));
+                    data.targetId = hard ? others[0].id : others[Math.floor(Math.random() * others.length)].id;
+                }
+            }
+            return act("discard", data);
         }
     }
 
