@@ -34,10 +34,7 @@
         const seated = Object.keys((state && state.players) || {}).filter(uid => users[uid]).sort();
         // Local timers: when this host started, and since when they've been sitting out.
         if (!game._hostWatch || game._hostWatch.uid !== host) game._hostWatch = { uid: host, since: now };
-        if (state && state.hostSince) ageOf(state.hostSince); // start its age on this device's clock (see hostChangeAge)
-        // The host's tenure in the state this device loaded at startup (null if it had no host): only
-        // that one predates this device, so only it may use the writer's clock (see hostChangeAge).
-        if (game._initialHostSince === undefined && game.readyTime) game._initialHostSince = (host && state && state.hostSince) || null;
+        if (state && state.hostSince) ageOf(state.hostSince, `host:${host}`); // start its age on this device's clock (see hostChangeAge)
         const out = !!host && seated.length > 0 && !seated.includes(host) && !isStaff(host);
         if (!out) game._hostOut = null;
         else if (!game._hostOut || game._hostOut.uid !== host) game._hostOut = { uid: host, since: now };
@@ -579,7 +576,11 @@
             this.ui.dealBtn = await createBtn(buttonsRow, "START GAME", "#4CAF50", () => this.sendAction("start-game"));
             this.ui.leaveBtn = await createBtn(buttonsRow, "LEAVE GAME", "#F44336", () => this.sendAction("leave-game"));
             this.ui.addAIBtn = await createBtn(buttonsRow, "+ AI", "#6a1b9a", () => this.sendAction("add-ai", { at: Date.now() }));
-            this.ui.removeAIBtn = await createBtn(buttonsRow, "- AI", "#4a148c", () => this.sendAction("remove-ai", { at: Date.now() }));
+            this.ui.removeAIBtn = await createBtn(buttonsRow, "- AI", "#4a148c", () => {
+                // Names the AI to remove, so a retried write can't remove a second one.
+                const ais = Object.keys((this.gameState && this.gameState.players) || {}).filter(isAIId);
+                if (ais.length) this.sendAction("remove-ai", { target: ais[ais.length - 1] });
+            });
             this.ui.aiLevelBtn = await createBtn(buttonsRow, "AI: HARD", "#7b1fa2", () =>
                 this.sendAction("set-ai-level", { level: this.gameState && this.gameState.aiLevel === 'easy' ? 'hard' : 'easy' }));
             this.ui.muteBtn = await createBtn(buttonsRow, "🔊", "#607D8B", () => {
@@ -841,7 +842,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
         // client saw the host.
         hostChangeAge(state, host) {
             if (!state.hostSince) return this._hostWatch && this._hostWatch.uid === host ? Date.now() - this._hostWatch.since : Infinity;
-            const seen = ageOf(state.hostSince);
+            const seen = ageOf(state.hostSince, `host:${host}`);
             return state.hostSince === this._initialHostSince ? Math.max(seen, Date.now() - state.hostSince) : seen;
         }
 
@@ -865,6 +866,9 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 player.disconnectTime = Date.now();
                 this.updateState({ players: this.gameState.players });
             }
+            // Someone waiting for the next game left: free their place in the queue.
+            const queue = (this.gameState && this.gameState.queue) || [];
+            if (queue.some(q => q.id === userId)) this.updateState({ queue: queue.filter(q => q.id !== userId) });
         }
 
         sync() {
@@ -877,6 +881,9 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 this.log("Error parsing game state:", error);
                 return;
             }
+            // The host tenure in the first state this device reads (none, if it has no host): only that
+            // one predates this device, so only it may use the writer's clock (see hostChangeAge).
+            if (this._initialHostSince === undefined) this._initialHostSince = (newGameState && newGameState.currentHostUid && newGameState.hostSince) || null;
 
             if (!newGameState) {
                 if (!this.gameState) {
@@ -905,6 +912,11 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                     }
                 }
             }
+            // Start every timer's age on this device's clock as soon as it arrives (not only once a
+            // display or the host looks at it), so a player who becomes host keeps the ages seen so far.
+            const g = this.gameState;
+            if (g && g.turnStartTime) ageOf(g.turnStartTime, `turn:${g.currentPlayerId}`);
+            for (const p of Object.values((g && g.players) || {})) if (p.disconnectTime) ageOf(p.disconnectTime, `gone:${p.id}`);
             this.updateUI();
         }
 
@@ -1006,9 +1018,11 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                     }
                     break;
                 case "remove-ai": {
-                    const ais = Object.keys(state.players).filter(isAIId);
-                    if (this.isHost() && ais.length) {
-                        state = this.applyGameLogic(state, "timeout-player", ais[ais.length - 1], "Host", { timedOutPlayerId: ais[ais.length - 1], playSound: true }) || state;
+                    // The AI named when the button was pressed; nothing if it has already gone (a retry
+                    // after the first write landed).
+                    const target = data && data.target;
+                    if (this.isHost() && target && isAIId(target) && state.players[target]) {
+                        state = this.applyGameLogic(state, "timeout-player", target, "Host", { timedOutPlayerId: target, playSound: true }) || state;
                     }
                     break;
                 }
