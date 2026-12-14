@@ -35,9 +35,9 @@
         // Local timers: when this host started, and since when they've been sitting out.
         if (!game._hostWatch || game._hostWatch.uid !== host) game._hostWatch = { uid: host, since: now };
         if (state && state.hostSince) ageOf(state.hostSince); // start its age on this device's clock (see hostChangeAge)
-        // The host's tenure in the first saved state this device loaded (one with a host): only that
-        // one predates this device, so only it may use the writer's clock (see hostChangeAge).
-        if (game._initialHostSince === undefined && host) game._initialHostSince = (state && state.hostSince) || null;
+        // The host's tenure in the state this device loaded at startup (null if it had no host): only
+        // that one predates this device, so only it may use the writer's clock (see hostChangeAge).
+        if (game._initialHostSince === undefined && game.readyTime) game._initialHostSince = (host && state && state.hostSince) || null;
         const out = !!host && seated.length > 0 && !seated.includes(host) && !isStaff(host);
         if (!out) game._hostOut = null;
         else if (!game._hostOut || game._hostOut.uid !== host) game._hostOut = { uid: host, since: now };
@@ -54,6 +54,9 @@
             const loadedAt = game.readyTime || now;
             if (now - game._hostGone.since < HOST_GRACE_MS || now - loadedAt < HOST_GRACE_MS) return host;
         }
+        // No host saved yet: nobody is elected in the first HOST_GRACE_MS after loading either, while
+        // the user list and the saved state fill in.
+        if (!host && (!game.readyTime || now - game.readyTime < HOST_GRACE_MS)) return null;
         return seated[0] || Object.keys(users).sort()[0] || null;
     }
 
@@ -61,10 +64,13 @@
     // Timestamps in the game state come from the clock of whoever wrote them, and players' clocks can
     // be minutes apart. So a stored timestamp is never compared with this device's clock: its age is
     // counted from when this device first saw it (as in UNO, Blackjack and HaH).
+    // `event` names what the timestamp belongs to (whose turn, whose disconnect), so a new event
+    // gets a fresh age even if its timestamp matches an earlier one.
     const firstSeen = new Map();
-    function ageOf(ts) {
-        if (!firstSeen.has(ts)) firstSeen.set(ts, Date.now());
-        return Date.now() - firstSeen.get(ts);
+    function ageOf(ts, event = '') {
+        const key = `${event}|${ts}`;
+        if (!firstSeen.has(key)) firstSeen.set(key, Date.now());
+        return Date.now() - firstSeen.get(key);
     }
     // --- AI players ---
     // The host can add AI players (ids starting "ai-") before a game, and picks how well they play
@@ -779,9 +785,16 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
         // The host button: CLAIM HOST for others; for the host, GIVE UP HOST opens the host role so
         // anyone can take it at once (no cooldown), and KEEP HOST closes it again. The host keeps
         // running the game until someone takes over, so nothing stalls.
+        // The saved host, not just the client hostFor elects: a newly elected client hasn't taken over
+        // the role (or its open/closed setting) until it has saved itself as host.
+        isSavedHost() {
+            const state = this.gameState || {};
+            return !!scene.localUser && state.currentHostUid !== undefined && state.currentHostUid !== null &&
+                String(state.currentHostUid) === String(scene.localUser.uid);
+        }
         onHostButton(button) {
             const state = this.gameState || {};
-            if (this.isHost()) {
+            if (this.isSavedHost()) {
                 this.setHostOpen(!state.hostOpen);
             } else if (state.hostOpen || this.mayClaimHost(button)) {
                 this.takeHost();
@@ -791,7 +804,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
         updateHostButton(button) {
             if (!button || Date.now() < (this._hostBtnMsgUntil || 0)) return;
             const open = !!(this.gameState && this.gameState.hostOpen);
-            const text = this.isHost() ? (open ? "KEEP HOST" : "GIVE UP HOST") : (open ? "TAKE HOST" : "CLAIM HOST");
+            const text = this.isSavedHost() ? (open ? "KEEP HOST" : "GIVE UP HOST") : (open ? "TAKE HOST" : "CLAIM HOST");
             if (button.text !== text) button.text = text;
         }
         takeHost() {
@@ -1008,7 +1021,6 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                         state.players[userId] = { ...ai, id: userId, name: userName };
                         delete state.players[userId].ai;
                         if (state.currentPlayerId === aiSeat) state.currentPlayerId = userId;
-                        if (state.winner === aiSeat) state.winner = userId;
                         this.triggerSound(state, "join");
                         break;
                     }
@@ -1053,7 +1065,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                         if (state.gameStarted) {
                             if (playerIds.length < 2) {
                                 state.gameStarted = false;
-                                state.winner = playerIds.length === 1 ? playerIds[0] : null;
+                                this.setWinner(state, playerIds.length === 1 ? playerIds[0] : null);
                                 if (state.winner) this.triggerSound(state, "win");
                             }
                         }
@@ -1163,7 +1175,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                         if (state.gameStarted) {
                             if (playerIds.length < 2) {
                                 state.gameStarted = false;
-                                state.winner = playerIds.length === 1 ? playerIds[0] : null;
+                                this.setWinner(state, playerIds.length === 1 ? playerIds[0] : null);
                                 if (state.winner) this.triggerSound(state, "win");
                             }
                         }
@@ -1238,7 +1250,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             }
 
             if (winnerId) {
-                state.winner = winnerId;
+                this.setWinner(state, winnerId);
                 state.gameStarted = false;
                 this.triggerSound(state, "win");
             } else {
@@ -1249,7 +1261,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
 
         initializeNewGame(state) {
             state.gameStarted = true;
-            state.winner = null;
+            this.setWinner(state, null);
             state.turnStartTime = null;
             state.turnDuration = TURN_DURATION;
 
@@ -1361,9 +1373,21 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
 
         // --- VALIDATION LOGIC ---
 
+        // The winner's name is saved with them, so the result still shows after the player (say an AI)
+        // is removed or someone takes over their seat.
+        setWinner(state, id) {
+            state.winner = id || null;
+            state.winnerName = id && state.players[id] ? state.players[id].name : null;
+        }
+
         validateHit(card, targetGroups, groupIndex, targetRound) {
              if (card.type === "skip") return false;
-             if (card.type === "wild") return true;
+             if (card.type === "wild") {
+                 // A wild fits any group, but a run can't grow past 12 cards.
+                 const wildReq = ROUNDS.find(p => p.id === targetRound)?.reqs?.[groupIndex];
+                 const wildGroup = (targetGroups || [])[groupIndex] || [];
+                 return !(wildReq && wildReq.type === 'run' && wildGroup.length >= 12);
+             }
 
              const roundReqs = ROUNDS.find(p => p.id === targetRound)?.reqs;
              if (!roundReqs || groupIndex >= roundReqs.length) return false;
@@ -1643,7 +1667,14 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             const queue = this.gameState.queue || [];
             const isQueued = queue.some(q => q.id === localUid);
             this.ui.joinBtn.SetStyles({ display: isPlaying || isQueued ? 'none' : 'flex' });
-            this.ui.joinBtn.text = this.gameState.gameStarted ? "JOIN NEXT GAME" : "JOIN GAME";
+            // No place: the table is full with no AI seat to take, or (during a game) the table and the
+            // queue for the next game together are full.
+            const nPlayers = Object.keys(players).length;
+            const hasAISeat = Object.keys(players).some(isAIId);
+            const noPlace = nPlayers >= MAX_PLAYERS ? !hasAISeat : (this.gameState.gameStarted && nPlayers + queue.length >= MAX_PLAYERS);
+            const joinText = noPlace ? "TABLE FULL"
+                : (this.gameState.gameStarted && nPlayers < MAX_PLAYERS ? "JOIN NEXT GAME" : "JOIN GAME");
+            if (this.ui.joinBtn.text !== joinText) this.ui.joinBtn.text = joinText;
             this.ui.leaveBtn.SetStyles({ display: isPlaying || isQueued ? 'flex' : 'none' });
             this.ui.leaveBtn.text = isQueued ? "LEAVE QUEUE" : "LEAVE GAME";
             this.ui.claimHostBtn.SetStyles({ display: 'flex' }); // CLAIM/TAKE HOST for others, GIVE UP/KEEP HOST for the host
@@ -1683,7 +1714,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
 
             if (this.gameState.winner) {
                 const winnerPlayer = players[this.gameState.winner];
-                this.ui.winnerLabel.text = `WINNER: ${winnerPlayer?.name || "???"}`;
+                this.ui.winnerLabel.text = `WINNER: ${this.gameState.winnerName || winnerPlayer?.name || "???"}`;
                 this.ui.winnerLabel.SetStyles({ display: 'flex' });
             } else {
                 this.ui.winnerLabel.SetStyles({ display: 'none' });
@@ -1826,10 +1857,10 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 const playerAtPos = Object.values(players).find(p => p.position === i);
 
                 if (playerAtPos && this.gameState.gameStarted && this.gameState.currentPlayerId === playerAtPos.id && this.gameState.turnStartTime) {
-                    const timeLeft = Math.max(0, Math.ceil((this.gameState.turnDuration - ageOf(this.gameState.turnStartTime)) / 1000));
+                    const timeLeft = Math.max(0, Math.ceil((this.gameState.turnDuration - ageOf(this.gameState.turnStartTime, `turn:${this.gameState.currentPlayerId}`)) / 1000));
                     slice.timerText.text = `(${timeLeft}s)`;
                 } else if (playerAtPos && playerAtPos.isDisconnected && playerAtPos.disconnectTime) {
-                    const timeLeft = Math.max(0, Math.ceil((DISCONNECT_TIMEOUT_MS - ageOf(playerAtPos.disconnectTime)) / 1000));
+                    const timeLeft = Math.max(0, Math.ceil((DISCONNECT_TIMEOUT_MS - ageOf(playerAtPos.disconnectTime, `gone:${playerAtPos.id}`)) / 1000));
                     slice.timerText.text = `(Disc: ${timeLeft}s)`;
                 } else {
                     slice.timerText.text = "";
@@ -1843,6 +1874,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             this.updateTimerDisplay();
             
             if (this.isHost()) this.driveHostLogic();
+            else this._aiStep = null; // a later turn as host starts the AI's delay afresh
         }
 
         driveHostLogic() {
@@ -1871,7 +1903,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                     player.isDisconnected = true;
                     player.disconnectTime = now;
                     stateChanged = true;
-                } else if (player.isDisconnected && player.disconnectTime && (ageOf(player.disconnectTime) >= DISCONNECT_TIMEOUT_MS)) {
+                } else if (player.isDisconnected && player.disconnectTime && (ageOf(player.disconnectTime, `gone:${userId}`) >= DISCONNECT_TIMEOUT_MS)) {
                     this.log(`Player ${userId} grace period expired. Removing.`);
                     this.applyGameLogic(this.gameState, "timeout-player", userId, player.name, { timedOutPlayerId: userId, playSound: true });
                     stateChanged = true;
@@ -1880,7 +1912,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
 
             // Turn timer logic
             if (this.gameState.gameStarted && this.gameState.currentPlayerId && this.gameState.turnStartTime) {
-                const timeElapsed = ageOf(this.gameState.turnStartTime);
+                const timeElapsed = ageOf(this.gameState.turnStartTime, `turn:${this.gameState.currentPlayerId}`);
 
                 if (timeElapsed >= this.gameState.turnDuration) {
                     this.log(`Player ${this.gameState.currentPlayerId} timed out!`);
@@ -1919,11 +1951,12 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
 
         // Host: plays one step of an AI player's turn, a moment after the last. True if the state changed.
         driveAI(state) {
-            if (!state.gameStarted || state.winner) return false;
+            if (!state.gameStarted || state.winner) { this._aiStep = null; return false; }
             const aiId = state.currentPlayerId;
             const me = state.players[aiId];
             if (!isAIId(aiId) || !me) { this._aiStep = null; return false; }
-            const key = `${aiId}|${state.turnState}|${me.hand.length}|${state.discardPile.length}`;
+            // turnStartTime makes each turn its own step, so every new turn gets its own delay.
+            const key = `${aiId}|${state.turnStartTime}|${state.turnState}|${me.hand.length}|${state.discardPile.length}`;
             if (!this._aiStep || this._aiStep.key !== key) this._aiStep = { key, at: Date.now() + 1000 + Math.random() * 1000 };
             if (Date.now() < this._aiStep.at) return false;
             this._aiStep = null;
@@ -1934,7 +1967,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
 
             if (state.turnState === TURN_STATE.AWAITING_DRAW) {
                 if (top && top.type !== 'skip') {
-                    let take = top.type === 'wild';
+                    let take = hard && top.type === 'wild'; // easy always draws from the deck
                     if (hard && !take && !me.completedRoundThisHand) {
                         const worst = Math.min(...me.hand.map(c => this.aiCardValue(c, me.hand, me.currentRound)));
                         take = !!this.findValidRoundCombination([...me.hand, top], me.currentRound) ||
@@ -1950,7 +1983,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             if (!me.completedRoundThisHand) {
                 const combo = this.findValidRoundCombination(me.hand, me.currentRound);
                 if (combo) return act("lay-down-round", { cardIds: combo.flat().map(c => c.id) });
-            } else {
+            } else if (hard) {
                 // Then play off cards on any laid-down group they fit (keeping one to discard).
                 for (const card of me.hand) {
                     if (card.type === 'skip' || me.hand.length <= 1) continue;
