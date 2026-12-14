@@ -575,7 +575,7 @@
             this.ui.joinBtn = await createBtn(buttonsRow, "JOIN GAME", "#2196F3", () => this.sendAction("join-game"));
             this.ui.dealBtn = await createBtn(buttonsRow, "START GAME", "#4CAF50", () => this.sendAction("start-game"));
             this.ui.leaveBtn = await createBtn(buttonsRow, "LEAVE GAME", "#F44336", () => this.sendAction("leave-game"));
-            this.ui.addAIBtn = await createBtn(buttonsRow, "+ AI", "#6a1b9a", () => this.sendAction("add-ai", { at: Date.now() }));
+            this.ui.addAIBtn = await createBtn(buttonsRow, "+ AI", "#6a1b9a", () => this.sendAction("add-ai", { at: Date.now(), id: AI_PREFIX + Math.random().toString(36).slice(2, 8) }));
             this.ui.removeAIBtn = await createBtn(buttonsRow, "- AI", "#4a148c", () => {
                 // Names the AI to remove, so a retried write can't remove a second one.
                 const ais = Object.keys((this.gameState && this.gameState.players) || {}).filter(isAIId);
@@ -843,7 +843,8 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
         hostChangeAge(state, host) {
             if (!state.hostSince) return this._hostWatch && this._hostWatch.uid === host ? Date.now() - this._hostWatch.since : Infinity;
             const seen = ageOf(state.hostSince, `host:${host}`);
-            return state.hostSince === this._initialHostSince ? Math.max(seen, Date.now() - state.hostSince) : seen;
+            // The same tenure as at load: the same host and the same hostSince.
+            return `${host}|${state.hostSince}` === this._initialHostSince ? Math.max(seen, Date.now() - state.hostSince) : seen;
         }
 
         isHost() {
@@ -883,7 +884,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             }
             // The host tenure in the first state this device reads (none, if it has no host): only that
             // one predates this device, so only it may use the writer's clock (see hostChangeAge).
-            if (this._initialHostSince === undefined) this._initialHostSince = (newGameState && newGameState.currentHostUid && newGameState.hostSince) || null;
+            if (this._initialHostSince === undefined) this._initialHostSince = (newGameState && newGameState.currentHostUid && newGameState.hostSince) ? `${newGameState.currentHostUid}|${newGameState.hostSince}` : null;
 
             if (!newGameState) {
                 if (!this.gameState) {
@@ -1002,14 +1003,16 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                     if (this.isHost() && ['easy', 'hard'].includes(data.level)) state.aiLevel = data.level;
                     break;
                 case "add-ai":
-                    if (this.isHost() && (!state.gameStarted || state.winner) && Object.keys(state.players).length < MAX_PLAYERS) {
+                    // The id is chosen once per press, so a retry of a write that did land adds no second AI.
+                    const newId = (data && typeof data.id === 'string' && isAIId(data.id)) ? data.id : AI_PREFIX + Math.random().toString(36).slice(2, 8);
+                    if (this.isHost() && !state.players[newId] && (!state.gameStarted || state.winner) && Object.keys(state.players).length < MAX_PLAYERS) {
                         const taken = new Set(Object.values(state.players).map(p => p.name));
                         let n = 1;
                         while (taken.has(`AI ${n}`)) n++;
                         const usedPositions = Object.values(state.players).map(p => p.position);
                         let pos = 0;
                         while (usedPositions.includes(pos)) pos++;
-                        const id = AI_PREFIX + Math.random().toString(36).slice(2, 8);
+                        const id = newId;
                         state.players[id] = {
                             id, name: `AI ${n}`, ai: true, hand: [], score: 0, position: pos,
                             currentRound: 1, completedRoundThisHand: false, laidDownCards: [], skipped: false
