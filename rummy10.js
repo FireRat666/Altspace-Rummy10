@@ -39,7 +39,10 @@
         else if (!game._hostOut || game._hostOut.uid !== host) game._hostOut = { uid: host, since: now };
         if (host && users[host]) {
             game._hostGone = null;
-            if (game._hostOut && now - game._hostOut.since >= HOST_AWAY_MS) return seated[0];
+            // The host keeps running the game until the replacement has saved itself as host, so
+            // there is never a gap with nobody hosting while the clients' timers disagree.
+            const local = scene.localUser && String(scene.localUser.uid);
+            if (game._hostOut && now - game._hostOut.since >= HOST_AWAY_MS && local !== String(host)) return seated[0];
             return host;
         }
         if (host) {
@@ -788,7 +791,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             if (button.text !== text) button.text = text;
         }
         takeHost() {
-            this.updateState({ currentHostUid: scene.localUser.uid, hostOpen: false });
+            this.updateState({ currentHostUid: scene.localUser.uid, hostSince: Date.now(), hostOpen: false });
         }
         setHostOpen(open) {
             this.updateState({ hostOpen: open });
@@ -802,7 +805,11 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             if (isStaff(me) || !host || !users[host] || state.hostOpen) return true;
             const players = state.players || {};
             let reason = null;
-            if (this._hostWatch && this._hostWatch.uid === host && Date.now() - this._hostWatch.since < HOST_CLAIM_COOLDOWN_MS) reason = "HOST JUST CHANGED";
+            // hostSince is saved with the state when the host changes, so a reload doesn't restart the
+            // cooldown. States saved before it existed fall back to when this client saw the change.
+            const sinceChange = state.hostSince ? Date.now() - state.hostSince
+                : (this._hostWatch && this._hostWatch.uid === host ? Date.now() - this._hostWatch.since : Infinity);
+            if (sinceChange < HOST_CLAIM_COOLDOWN_MS) reason = "HOST JUST CHANGED";
             else if (players[host]) reason = "HOST IS PLAYING";
             else if (!players[me]) reason = "JOIN FIRST";
             if (!reason) return true;
@@ -1628,7 +1635,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             this.ui.joinBtn.text = this.gameState.gameStarted ? "JOIN NEXT GAME" : "JOIN GAME";
             this.ui.leaveBtn.SetStyles({ display: isPlaying || isQueued ? 'flex' : 'none' });
             this.ui.leaveBtn.text = isQueued ? "LEAVE QUEUE" : "LEAVE GAME";
-            this.ui.claimHostBtn.SetStyles({ display: userIsHost ? 'none' : 'flex' });
+            this.ui.claimHostBtn.SetStyles({ display: 'flex' }); // CLAIM/TAKE HOST for others, GIVE UP/KEEP HOST for the host
             
             const numPlayers = Object.keys(players).length;
             const numAI = Object.keys(players).filter(isAIId).length;
@@ -1831,7 +1838,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             // We're running this, so we're the host (see hostFor). Save it if the old host left.
             if (this.gameState.currentHostUid !== scene.localUser.uid) {
                 this.log(`Taking over as host from ${this.gameState.currentHostUid || 'nobody'}.`);
-                this.updateState({ currentHostUid: scene.localUser.uid, hostOpen: false });
+                this.updateState({ currentHostUid: scene.localUser.uid, hostSince: Date.now(), hostOpen: false });
             }
             
             const now = Date.now();
