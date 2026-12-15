@@ -35,7 +35,8 @@
         // Local timers: when this host started, and since when they've been sitting out.
         if (!game._hostWatch || game._hostWatch.uid !== host) game._hostWatch = { uid: host, since: now };
         if (state && state.hostSince) ageOf(state.hostSince, `host:${host}`); // start its age on this device's clock (see hostChangeAge)
-        const out = !!host && seated.length > 0 && !seated.includes(host) && !isStaff(host);
+        // Only time sitting out while a game is on counts (not lobby time).
+        const out = !!host && !!(state && state.gameStarted) && seated.length > 0 && !seated.includes(host) && !isStaff(host);
         if (!out) game._hostOut = null;
         else if (!game._hostOut || game._hostOut.uid !== host) game._hostOut = { uid: host, since: now };
         if (host && users[host]) {
@@ -1072,7 +1073,12 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                             this.nextTurn(state);
                         }
                         // Their cards go under the discard pile, so they stay in the game.
-                        if (player.hand && player.hand.length) state.discardPile.unshift(...player.hand);
+                        // With no discard showing, they go to the bottom of the deck instead: one of them would
+                        // otherwise become the card on show.
+                        if (player.hand && player.hand.length) {
+                            if (state.discardPile.length) state.discardPile.unshift(...player.hand);
+                            else state.deck.push(...player.hand);
+                        }
                         
                         delete state.players[userId];
                         
@@ -1173,7 +1179,8 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                         // Put their hand back under the discard pile so cards aren't lost (on top, the next
                         // player could pick up one of their cards instead of the real discard)
                         if (timedOutPlayer.hand && timedOutPlayer.hand.length > 0) {
-                            state.discardPile.unshift(...timedOutPlayer.hand);
+                            if (state.discardPile.length) state.discardPile.unshift(...timedOutPlayer.hand);
+                            else state.deck.push(...timedOutPlayer.hand); // nothing on show: under the deck
                             timedOutPlayer.hand = [];
                         }
 
@@ -1896,13 +1903,17 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
 
         driveHostLogic() {
             // We're running this, so we're the host (see hostFor). Save it if the old host left.
-            if (this.gameState.currentHostUid !== scene.localUser.uid) {
-                this.log(`Taking over as host from ${this.gameState.currentHostUid || 'nobody'}.`);
-                this.updateState({ currentHostUid: scene.localUser.uid, hostSince: Date.now(), hostOpen: false });
-            }
-            
             const now = Date.now();
             let stateChanged = false;
+            if (this.gameState.currentHostUid !== scene.localUser.uid) {
+                this.log(`Taking over as host from ${this.gameState.currentHostUid || 'nobody'}.`);
+                // Saved together with anything else this tick changes: a separate write followed by a
+                // re-read of the space (which may not show it yet) could put the old host back.
+                this.gameState.currentHostUid = scene.localUser.uid;
+                this.gameState.hostSince = now;
+                this.gameState.hostOpen = false;
+                stateChanged = true;
+            }
 
             // Handle disconnected players and automatic timeouts
             for (const userId in this.gameState.players) {
