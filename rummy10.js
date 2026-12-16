@@ -397,7 +397,7 @@
             if (hRoot.parent && hRoot.parent.SetStyles) hRoot.parent.SetStyles({ backgroundColor: 'rgba(0, 0, 0, 0)' });
 
             const actionsRow = hPanel.CreateVisualElement(hRoot); await actionsRow.Async();
-            actionsRow.SetStyles({ display: 'flex', flexDirection: 'row', marginBottom: '20px', backgroundColor: 'rgba(0, 0, 0, 0)', flexWrap: 'wrap', justifyContent: 'center' });
+            actionsRow.SetStyles({ display: 'flex', width: '100%', flexDirection: 'row', marginBottom: '20px', backgroundColor: 'rgba(0, 0, 0, 0)', flexWrap: 'wrap', justifyContent: 'center' });
 
             const selectionLabel = hPanel.CreateLabel(undefined, actionsRow); await selectionLabel.Async();
             selectionLabel.text = "";
@@ -562,7 +562,7 @@
             this.ui.statusLabel = statusLabel;
 
             const buttonsRow = panel.CreateVisualElement(rootEl); await buttonsRow.Async();
-            buttonsRow.SetStyles({ display: 'flex', flexDirection: 'row', marginBottom: '15px', backgroundColor: 'rgba(0, 0, 0, 0)', flexWrap: 'wrap', justifyContent: 'center' });
+            buttonsRow.SetStyles({ display: 'flex', width: '100%', flexDirection: 'row', marginBottom: '15px', backgroundColor: 'rgba(0, 0, 0, 0)', flexWrap: 'wrap', justifyContent: 'center' });
 
             const createBtn = async (parent, text, color, handler) => {
                 const btn = panel.CreateButton(parent); await btn.Async();
