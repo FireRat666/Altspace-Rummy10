@@ -583,7 +583,7 @@
                 if (ais.length) this.sendAction("remove-ai", { target: ais[ais.length - 1] });
             });
             this.ui.aiLevelBtn = await createBtn(buttonsRow, "AI: HARD", "#7b1fa2", () =>
-                this.sendAction("set-ai-level", { level: this.gameState && this.gameState.aiLevel === 'easy' ? 'hard' : 'easy' }));
+                this.sendAction("set-ai-level", { level: this.gameState && this.gameState.aiLevel === 'easy' ? 'hard' : 'easy', rev: ((this.gameState && this.gameState.aiLevelRev) || 0) + 1 }));
             this.ui.muteBtn = await createBtn(buttonsRow, "🔊", "#607D8B", () => {
                 this.isMuted = !this.isMuted;
                 this.ui.muteBtn.text = this.isMuted ? "🔇" : "🔊";
@@ -965,10 +965,10 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 currentSpaceState = this.getDefaultState();
             }
 
-            // A draw is for the turn it was pressed in: a retry finding a later turn (even the same player's
-            // next one) does nothing, so it can't pick the draw pile for that turn.
-            if (action === "draw-deck" || action === "draw-discard") {
-                const turn = `${currentSpaceState.currentPlayerId}|${currentSpaceState.turnStartTime}`;
+            // A turn action is for the turn it was pressed in: a retry finding a later turn or hand (even the
+            // same player's next turn) does nothing. turnNo stays the same through a turn's draw.
+            if (["draw-deck", "draw-discard", "discard", "hit", "lay-down-round"].includes(action)) {
+                const turn = `${currentSpaceState.currentPlayerId}|${currentSpaceState.turnNo}`;
                 if (data._turn === undefined) data = { ...data, _turn: turn };
                 else if (data._turn !== turn) return;
             }
@@ -1009,7 +1009,11 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
 
             switch (action) {
                 case "set-ai-level":
-                    if (this.isHost() && ['easy', 'hard'].includes(data.level)) state.aiLevel = data.level;
+                    // rev: the choice's number; a late retry of an older choice doesn't undo a newer one.
+                    if (this.isHost() && ['easy', 'hard'].includes(data.level) && !(data.rev <= (state.aiLevelRev || 0))) {
+                        state.aiLevel = data.level;
+                        if (data.rev) state.aiLevelRev = data.rev;
+                    }
                     break;
                 case "add-ai":
                     // The id is chosen once per press, so a retry of a write that did land adds no second AI.
@@ -1334,6 +1338,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             }
             state.discardPile.push(firstCard);
             state.turnStartTime = Date.now();
+            state.turnNo = (state.turnNo || 0) + 1; // a new hand is a new turn
         }
 
         createRummy10Deck() {
@@ -1404,6 +1409,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             state.currentPlayerId = playerIds[currentIndex];
             state.turnState = TURN_STATE.AWAITING_DRAW;
             state.turnStartTime = Date.now();
+            state.turnNo = (state.turnNo || 0) + 1;
         }
 
         // --- VALIDATION LOGIC ---
