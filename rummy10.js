@@ -965,6 +965,14 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 currentSpaceState = this.getDefaultState();
             }
 
+            // A draw is for the turn it was pressed in: a retry finding a later turn (even the same player's
+            // next one) does nothing, so it can't pick the draw pile for that turn.
+            if (action === "draw-deck" || action === "draw-discard") {
+                const turn = `${currentSpaceState.currentPlayerId}|${currentSpaceState.turnStartTime}`;
+                if (data._turn === undefined) data = { ...data, _turn: turn };
+                else if (data._turn !== turn) return;
+            }
+
             let newState = JSON.parse(JSON.stringify(currentSpaceState));
             const updated = this.applyGameLogic(newState, action, senderUid || localUser.uid, localUser.name, data);
 
@@ -1006,7 +1014,10 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 case "add-ai":
                     // The id is chosen once per press, so a retry of a write that did land adds no second AI.
                     const newId = (data && typeof data.id === 'string' && isAIId(data.id)) ? data.id : AI_PREFIX + Math.random().toString(36).slice(2, 8);
-                    if (this.isHost() && !state.players[newId] && (!state.gameStarted || state.winner) && Object.keys(state.players).length < MAX_PLAYERS) {
+                    // aiAdded: ids already added (kept for the last few), so a late retry of an add whose AI
+                    // has since been removed doesn't bring it back.
+                    if (this.isHost() && !state.players[newId] && !(state.aiAdded || []).includes(newId) && (!state.gameStarted || state.winner) && Object.keys(state.players).length < MAX_PLAYERS) {
+                        state.aiAdded = [...(state.aiAdded || []).slice(-9), newId];
                         const taken = new Set(Object.values(state.players).map(p => p.name));
                         let n = 1;
                         while (taken.has(`AI ${n}`)) n++;
@@ -1948,6 +1959,12 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                     stateChanged = true;
                 }
             }
+
+            // Queue places of people who left while nobody was hosting (onSpaceUserLeft only runs on the
+            // host): free them now, once the user list has had time to fill in after loading.
+            const queue = this.gameState.queue || [];
+            const stillHere = queue.filter(q => scene.users[q.id] || q.id === scene.localUser.uid);
+            if (this.readyTime && now - this.readyTime >= HOST_GRACE_MS && stillHere.length !== queue.length) { this.gameState.queue = stillHere; stateChanged = true; }
 
             if (this.driveAI(this.gameState)) stateChanged = true;
 
