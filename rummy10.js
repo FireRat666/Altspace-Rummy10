@@ -967,6 +967,17 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
 
             // A turn action is for the turn it was pressed in: a retry finding a later turn or hand (even the
             // same player's next turn) does nothing. turnNo stays the same through a turn's draw.
+            // Join/leave: only the latest one pressed here is retried (a retry of an older one would undo it).
+            if (action === "join-game" || action === "leave-game") {
+                if (data._intent === undefined) data = { ...data, _intent: (this._intentSeq = (this._intentSeq || 0) + 1) };
+                else if (data._intent !== this._intentSeq) return;
+            }
+            // START: a retry only while the game it was meant to start hasn't started (gameNo counts starts).
+            if (action === "start-game") {
+                const gen = currentSpaceState.gameNo || 0;
+                if (data._gen === undefined) data = { ...data, _gen: gen };
+                else if (data._gen !== gen) return;
+            }
             if (["draw-deck", "draw-discard", "discard", "hit", "lay-down-round"].includes(action)) {
                 const turn = `${currentSpaceState.currentPlayerId}|${currentSpaceState.turnNo}`;
                 if (data._turn === undefined) data = { ...data, _turn: turn };
@@ -1085,7 +1096,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                     if (state.queue) state.queue = state.queue.filter(q => q.id !== userId);
                     if (player) {
                         if (state.gameStarted && state.currentPlayerId === userId) {
-                            this.nextTurn(state);
+                            this.nextTurn(state, userId);
                         }
                         // Their cards go under the discard pile, so they stay in the game.
                         // With no discard showing, they go to the bottom of the deck instead: one of them would
@@ -1112,6 +1123,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 case "start-game":
                     if (this.isHost() && (!state.gameStarted || state.winner) && Object.keys(state.players).length >= 2) {
                         state = this.initializeNewGame(state);
+                        state.gameNo = (state.gameNo || 0) + 1;
                         this.triggerSound(state, "start");
                     }
                     break;
@@ -1169,6 +1181,8 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 case "discard":
                     if (player && state.currentPlayerId === userId && state.turnState === TURN_STATE.AWAITING_PLAY_OR_DISCARD) {
                         const cardToDiscard = player.hand.find(c => c.id === data.cardId);
+                        // A SKIP aimed at someone no longer at the table (say an AI whose seat was taken): keep the card.
+                        if (cardToDiscard && cardToDiscard.type === "skip" && data.targetId && !state.players[data.targetId]) return null;
                         if (cardToDiscard) {
                             player.hand = player.hand.filter(c => c.id !== data.cardId);
                             state.discardPile.push(cardToDiscard);
@@ -1200,7 +1214,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                         }
 
                         if (state.gameStarted && state.currentPlayerId === data.timedOutPlayerId) {
-                            this.nextTurn(state);
+                            this.nextTurn(state, data.timedOutPlayerId);
                         }
 
                         // Remove from players list
@@ -1382,7 +1396,8 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             }
         }
 
-        nextTurn(state) {
+        // exclude: a player who is leaving (the turn passes on from their seat, never to them).
+        nextTurn(state, exclude = null) {
             // Sort by seating position so turns follow the physical circle
             const playerIds = Object.values(state.players)
                 .sort((a, b) => a.position - b.position)
@@ -1395,7 +1410,8 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             do {
                 currentIndex = (currentIndex + 1) % playerIds.length;
                 loops++;
-                if (loops > playerIds.length) break; // Safety
+                if (loops > playerIds.length * 2) break; // Safety (a second pass, as the first clears skips)
+                if (playerIds[currentIndex] === exclude) continue;
                 
                 if (state.players[playerIds[currentIndex]].skipped) {
                     // Clear the skipped flag so they get their NEXT turn, but skip them this time.
@@ -1601,6 +1617,13 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                             if (res) return res;
                         }
                     }
+                    // No colour works with the cards held (or none is held): wilds alone make a colour group.
+                    if (wilds.length >= req.count) {
+                        const groupCards = wilds.slice(0, req.count);
+                        const ids = new Set(groupCards.map(c => c.id));
+                        const res = solve(cards.filter(c => !ids.has(c.id)), reqIndex + 1, [...currentSelection, groupCards]);
+                        if (res) return res;
+                    }
                 }
                 
                 return null;
@@ -1648,6 +1671,8 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                             borderRadius: '12px', fontSize: '24px', marginTop: '10px', marginRight: '10px', marginBottom: '10px', marginLeft: '10px', borderWidth: '0px'
                         });
                         btn.OnClick(() => {
+                            // That player may have gone (an AI's seat taken over): show the list again.
+                            if (!this.gameState.players[id]) return this.openSkipTargetModal();
                             this.sendAction("discard", { cardId: this.selectedCardIds[0], targetId: id });
                             this.selectedCardIds = [];
                             slice.skipModal.SetStyles({ display: 'none' });
@@ -1682,6 +1707,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                                 borderRadius: '12px', fontSize: '24px', marginTop: '10px', marginRight: '10px', marginBottom: '10px', marginLeft: '10px', borderWidth: '0px'
                             });
                             btn.OnClick(() => {
+                                if (!this.gameState.players[id]) return this.openHitTargetModal(); // gone: show the list again
                                 this.sendAction("hit", { cardId: this.selectedCardIds[0], targetPlayerId: id, targetGroupIndex: index });
                                 this.selectedCardIds = [];
                                 slice.hitModal.SetStyles({ display: 'none' });
