@@ -20,12 +20,16 @@
     const HOST_AWAY_MS = 3 * 60 * 1000;
     // After any host change, only the space owner and admins can use CLAIM HOST for this long.
     const HOST_CLAIM_COOLDOWN_MS = 2 * 60 * 1000;
-    const isStaff = uid => {
+    // Space owner or admin (moderators). Other players' admin status may not reach this client, so a host who
+    // is one says so in the saved state (hostStaff, written by the host itself) for everyone to go by.
+    const isStaff = (uid, state) => {
         if (!uid) return false;
         const owner = scene.space && scene.space.owner && String(scene.space.owner.uid);
         const u = (scene.localUser && String(scene.localUser.uid) === String(uid)) ? scene.localUser : (scene.users || {})[uid];
-        return String(uid) === owner || !!(u && u.isSpaceAdmin);
+        if (String(uid) === owner || !!(u && u.isSpaceAdmin)) return true;
+        return !!(state && state.hostStaff && String(state.currentHostUid) === String(uid));
     };
+    const localIsStaff = () => !!scene.localUser && isStaff(scene.localUser.uid);
     function hostFor(game) {
         const users = scene.users || {};
         const state = game.gameState;
@@ -36,7 +40,7 @@
         if (!game._hostWatch || game._hostWatch.uid !== host) game._hostWatch = { uid: host, since: now };
         if (state && state.hostSince) ageOf(state.hostSince, `host:${host}`); // start its age on this device's clock (see hostChangeAge)
         // Only time sitting out while a game is on counts (not lobby time).
-        const out = !!host && !!(state && state.gameStarted) && seated.length > 0 && !seated.includes(host) && !isStaff(host);
+        const out = !!host && !!(state && state.gameStarted) && seated.length > 0 && !seated.includes(host) && !isStaff(host, state);
         if (!out) game._hostOut = null;
         else if (!game._hostOut || game._hostOut.uid !== host) game._hostOut = { uid: host, since: now };
         if (host && users[host]) {
@@ -810,7 +814,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             if (button.text !== text) button.text = text;
         }
         takeHost() {
-            this.updateState({ currentHostUid: scene.localUser.uid, hostSince: Date.now(), hostOpen: false });
+            this.updateState({ currentHostUid: scene.localUser.uid, hostSince: Date.now(), hostOpen: false, hostStaff: localIsStaff() });
         }
         setHostOpen(open) {
             this.updateState({ hostOpen: open });
@@ -979,6 +983,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 else if (data._gen !== gen) return;
             }
             if (["draw-deck", "draw-discard", "discard", "hit", "lay-down-round"].includes(action)) {
+                if (!currentSpaceState.gameStarted || currentSpaceState.winner) return; // no game on (or it has ended): nothing to play
                 const turn = `${currentSpaceState.currentPlayerId}|${currentSpaceState.turnNo}`;
                 if (data._turn === undefined) data = { ...data, _turn: turn };
                 else if (data._turn !== turn) return;
@@ -1551,6 +1556,13 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                             if (res) return res;
                         }
                     }
+                    // No value works with the cards left (e.g. the naturals went to an earlier group): wilds alone make a set.
+                    if (wilds.length >= req.count) {
+                        const groupCards = wilds.slice(0, req.count);
+                        const ids = new Set(groupCards.map(c => c.id));
+                        const res = solve(cards.filter(c => !ids.has(c.id)), reqIndex + 1, [...currentSelection, groupCards]);
+                        if (res) return res;
+                    }
                 } else if (req.type === 'run') {
                     for (let startVal = 1; startVal <= 12 - req.count + 1; startVal++) {
                         let branchCards = [...cards];
@@ -1957,6 +1969,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 this.gameState.hostOpen = false;
                 stateChanged = true;
             }
+            if (!!this.gameState.hostStaff !== localIsStaff()) { this.gameState.hostStaff = localIsStaff(); stateChanged = true; }
 
             // Handle disconnected players and automatic timeouts
             for (const userId in this.gameState.players) {
