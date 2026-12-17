@@ -27,7 +27,7 @@
         const owner = scene.space && scene.space.owner && String(scene.space.owner.uid);
         const u = (scene.localUser && String(scene.localUser.uid) === String(uid)) ? scene.localUser : (scene.users || {})[uid];
         if (String(uid) === owner || !!(u && u.isSpaceAdmin)) return true;
-        return !!(state && state.hostStaff && String(state.currentHostUid) === String(uid));
+        return !!(state && state.hostStaff && String(state.hostStaff) === String(uid) && String(state.currentHostUid) === String(uid));
     };
     const localIsStaff = () => !!scene.localUser && isStaff(scene.localUser.uid);
     function hostFor(game) {
@@ -577,7 +577,7 @@
                 return btn;
             };
 
-            this.ui.joinBtn = await createBtn(buttonsRow, "JOIN GAME", "#2196F3", () => this.sendAction("join-game"));
+            this.ui.joinBtn = await createBtn(buttonsRow, "JOIN GAME", "#2196F3", () => { if (!this._tableFull) this.sendAction("join-game"); });
             this.ui.dealBtn = await createBtn(buttonsRow, "START GAME", "#4CAF50", () => this.sendAction("start-game"));
             this.ui.leaveBtn = await createBtn(buttonsRow, "LEAVE GAME", "#F44336", () => this.sendAction("leave-game"));
             this.ui.addAIBtn = await createBtn(buttonsRow, "+ AI", "#6a1b9a", () => this.sendAction("add-ai", { at: Date.now(), id: AI_PREFIX + Math.random().toString(36).slice(2, 8) }));
@@ -814,7 +814,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             if (button.text !== text) button.text = text;
         }
         takeHost() {
-            this.updateState({ currentHostUid: scene.localUser.uid, hostSince: Date.now(), hostOpen: false, hostStaff: localIsStaff() });
+            this.updateState({ currentHostUid: scene.localUser.uid, hostSince: Date.now(), hostOpen: false, hostStaff: localIsStaff() ? String(scene.localUser.uid) : null });
         }
         setHostOpen(open) {
             this.updateState({ hostOpen: open });
@@ -1062,6 +1062,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                     break;
                 }
                 case "join-game": {
+                    let joined = false; // nothing changes (no place, or already in): the request is refused, nothing written
                     const aiSeat = Object.keys(state.players).find(isAIId);
                     if (!player && aiSeat && Object.keys(state.players).length >= MAX_PLAYERS) {
                         // Table full: take over an AI's seat, with its hand, round and laid-down cards.
@@ -1073,7 +1074,6 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                         this.triggerSound(state, "join");
                         break;
                     }
-                }
                     if (!player && state.gameStarted) {
                         // A game is being played: wait in the queue and sit down when it ends.
                         if (!state.queue) state.queue = [];
@@ -1081,6 +1081,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                         if (!queued && Object.keys(state.players).length + state.queue.length < MAX_PLAYERS) {
                             state.queue.push({ id: userId, name: userName });
                             this.triggerSound(state, "join");
+                            joined = true;
                         }
                     }
                     if (!player && !state.gameStarted) {
@@ -1094,9 +1095,12 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                                 currentRound: 1, completedRoundThisHand: false, laidDownCards: [], skipped: false
                             };
                             this.triggerSound(state, "join");
+                            joined = true;
                         }
                     }
+                    if (!joined) return null;
                     break;
+                }
                 case "leave-game":
                     if (state.queue) state.queue = state.queue.filter(q => q.id !== userId);
                     if (player) {
@@ -1754,6 +1758,8 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             const joinText = noPlace ? "TABLE FULL"
                 : (this.gameState.gameStarted && nPlayers < MAX_PLAYERS ? "JOIN NEXT GAME" : "JOIN GAME");
             if (this.ui.joinBtn.text !== joinText) this.ui.joinBtn.text = joinText;
+            this._tableFull = noPlace; // TABLE FULL can't be pressed
+            this.ui.joinBtn.SetStyles({ backgroundColor: noPlace ? '#555555' : '#2196F3' });
             this.ui.leaveBtn.SetStyles({ display: isPlaying || isQueued ? 'flex' : 'none' });
             this.ui.leaveBtn.text = isQueued ? "LEAVE QUEUE" : "LEAVE GAME";
             this.ui.claimHostBtn.SetStyles({ display: 'flex' }); // CLAIM/TAKE HOST for others, GIVE UP/KEEP HOST for the host
@@ -1969,7 +1975,9 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 this.gameState.hostOpen = false;
                 stateChanged = true;
             }
-            if (!!this.gameState.hostStaff !== localIsStaff()) { this.gameState.hostStaff = localIsStaff(); stateChanged = true; }
+            // hostStaff names the host it is about, so it never carries over to another host.
+            const staffMark = localIsStaff() ? String(scene.localUser.uid) : null;
+            if ((this.gameState.hostStaff || null) !== staffMark) { this.gameState.hostStaff = staffMark; stateChanged = true; }
 
             // Handle disconnected players and automatic timeouts
             for (const userId in this.gameState.players) {
