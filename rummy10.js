@@ -74,6 +74,72 @@
         if (!firstSeen.has(key)) firstSeen.set(key, Date.now());
         return Date.now() - firstSeen.get(key);
     }
+
+    // --- Shared internet time ---
+    // Players' clocks can be minutes apart, so times saved in the game (a turn's start, a deadline) can't be
+    // compared with this device's clock directly. When the game loads it asks the internet for the time
+    // (firer.at first, then public time servers) and works out how far this device's clock is off:
+    // netNow() is the corrected time. If no source answers, netNow() is this device's own clock and
+    // NET_TIME.synced stays false; times saved by a player without the internet time aren't trusted either
+    // (the game then times things from when this device first saw them, as before). One check is shared by
+    // every FireRat game on the page.
+    const NET_TIME = (() => {
+        const w = typeof window !== 'undefined' ? window : {};
+        if (w.__firerNetTime) return w.__firerNetTime;
+        const clock = { offset: 0, synced: false, source: 'device' };
+        w.__firerNetTime = clock;
+        // Asks one source; returns how far this device's clock is behind it (ms), timed from the middle of
+        // the request.
+        const ask = async (url, read) => {
+            const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+            const timer = ctrl ? setTimeout(() => ctrl.abort(), 4000) : null;
+            try {
+                const t0 = Date.now();
+                const res = await fetch(url, { cache: 'no-store', signal: ctrl ? ctrl.signal : undefined });
+                const t1 = Date.now();
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                const server = await read(res);
+                if (!Number.isFinite(server)) throw new Error('no time in the answer');
+                return server - (t0 + t1) / 2;
+            } finally { if (timer) clearTimeout(timer); }
+        };
+        const SOURCES = [
+            // firer.at (GitHub Pages): its Date header, which a game can only read if the site lets other sites
+            // see it (Access-Control-Expose-Headers: Date). It doesn't yet, so this is skipped quickly for now.
+            ['firer.at', 'https://firer.at/', async r => { const d = r.headers.get('date'); return d ? Date.parse(d) + 500 : NaN; }], // whole seconds: +0.5 s on average
+            // Public time servers that any website may ask.
+            ['timeapi.io', 'https://timeapi.io/api/time/current/zone?timeZone=UTC', async r => { const j = await r.json(); return Date.parse(String(j.dateTime).slice(0, 23) + 'Z'); }],
+            ['timeapi.io (again)', 'https://timeapi.io/api/time/current/zone?timeZone=UTC', async r => { const j = await r.json(); return Date.parse(String(j.dateTime).slice(0, 23) + 'Z'); }],
+            ['worldtimeapi.org', 'https://worldtimeapi.org/api/timezone/Etc/UTC', async r => { const j = await r.json(); return Date.parse(j.utc_datetime); }]
+        ];
+        clock.ready = (async () => {
+            if (typeof fetch !== 'function') return;
+            for (const [name, url, read] of SOURCES) {
+                try {
+                    const offset = await ask(url, read);
+                    if (Math.abs(offset) > 30 * 24 * 3600 * 1000) throw new Error('implausible time');
+                    clock.offset = offset;
+                    clock.synced = true;
+                    clock.source = name;
+                    console.log(`Internet time from ${name}: this device's clock is ${Math.round(-offset)} ms off`);
+                    return;
+                } catch (e) { console.warn(`Internet time from ${name} failed:`, e && e.message ? e.message : e); }
+            }
+            console.warn("No internet time: using this device's clock");
+        })();
+        return clock;
+    })();
+    const netNow = () => Date.now() + NET_TIME.offset;
+
+    // Whether the game state last seen here was saved with internet time (its netTime).
+    let stateNet = false;
+    // Age of a time saved in the game state (a turn's start, a disconnect, the host's start): by internet time
+    // when this device and the state's writer both have it, so every player and a new host agree; otherwise
+    // from when this device first saw it (ageOf).
+    function stateAge(ts, event = '') {
+        if (NET_TIME.synced && stateNet && typeof ts === 'number' && ts > 0) return Math.max(0, netNow() - ts);
+        return ageOf(ts, event);
+    }
     // --- AI players ---
     // The host can add AI players (ids starting "ai-") before a game, and picks how well they play
     // (state.aiLevel). The host plays their turns, a step at a time. When the table is full and a
@@ -814,7 +880,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             if (button.text !== text) button.text = text;
         }
         takeHost() {
-            this.updateState({ currentHostUid: scene.localUser.uid, hostSince: Date.now(), hostOpen: false, hostStaff: localIsStaff() ? String(scene.localUser.uid) : null });
+            this.updateState({ currentHostUid: scene.localUser.uid, hostSince: netNow(), hostOpen: false, hostStaff: localIsStaff() ? String(scene.localUser.uid) : null });
         }
         setHostOpen(open) {
             this.updateState({ hostOpen: open });
@@ -847,7 +913,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
         // client saw the host.
         hostChangeAge(state, host) {
             if (!state.hostSince) return this._hostWatch && this._hostWatch.uid === host ? Date.now() - this._hostWatch.since : Infinity;
-            const seen = ageOf(state.hostSince, `host:${host}`);
+            const seen = stateAge(state.hostSince, `host:${host}`);
             // The same tenure as at load: the same host and the same hostSince.
             return `${host}|${state.hostSince}` === this._initialHostSince ? Math.max(seen, Date.now() - state.hostSince) : seen;
         }
@@ -869,7 +935,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             if (this.gameState && this.gameState.players[userId]) {
                 const player = this.gameState.players[userId];
                 player.isDisconnected = true;
-                player.disconnectTime = Date.now();
+                player.disconnectTime = netNow();
                 this.updateState({ players: this.gameState.players });
             }
             // Someone waiting for the next game left: free their place in the queue.
@@ -883,6 +949,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             let newGameState;
             try {
                 newGameState = newGameStateRaw ? JSON.parse(newGameStateRaw) : null;
+                stateNet = !!(newGameState && newGameState.netTime === true);
             } catch (error) {
                 this.log("Error parsing game state:", error);
                 return;
@@ -953,6 +1020,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 this.gameState.lastSound = { file: this.gameState._triggerSound, ts: Date.now() };
                 delete this.gameState._triggerSound;
             }
+            this.gameState.netTime = NET_TIME.synced; stateNet = NET_TIME.synced; // its times are internet time (see stateAge)
             scene.SetPublicSpaceProps({ [this.stateKey]: JSON.stringify(this.gameState) });
             this.sync();
         }
@@ -1002,6 +1070,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 // same moment can lose one; if ours was lost, apply it again to the newer state.
                 const actionId = Math.random().toString(36).slice(2, 9);
                 updated.recentActionIds = [...(updated.recentActionIds || []).slice(-9), actionId];
+                updated.netTime = NET_TIME.synced; // its times are internet time (see stateAge)
                 await scene.SetPublicSpaceProps({ [this.stateKey]: JSON.stringify(updated) });
                 this.sync();
                 const attempt = (data && data._attempt) || 0;
@@ -1140,7 +1209,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                     if (player && state.currentPlayerId === userId && state.turnState === TURN_STATE.AWAITING_DRAW) {
                         this.drawCardsForPlayer(state, userId, 1);
                         state.turnState = TURN_STATE.AWAITING_PLAY_OR_DISCARD;
-                        state.turnStartTime = Date.now();
+                        state.turnStartTime = netNow();
                         this.triggerSound(state, "draw_card");
                     }
                     break;
@@ -1150,7 +1219,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                         if (topDiscard && topDiscard.type !== "skip") {
                             player.hand.push(state.discardPile.pop());
                             state.turnState = TURN_STATE.AWAITING_PLAY_OR_DISCARD;
-                            state.turnStartTime = Date.now();
+                            state.turnStartTime = netNow();
                             this.triggerSound(state, "draw_card");
                         }
                     }
@@ -1246,7 +1315,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             }
 
             if (!state.gameStarted && state.queue && state.queue.length) this.seatQueue(state); // game over: the queue sits down
-            state.lastAction = { action, userId, timestamp: Date.now() };
+            state.lastAction = { action, userId, timestamp: netNow() };
             return state;
         }
 
@@ -1360,7 +1429,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 state.players[playerIds[0]].skipped = true;
             }
             state.discardPile.push(firstCard);
-            state.turnStartTime = Date.now();
+            state.turnStartTime = netNow();
             state.turnNo = (state.turnNo || 0) + 1; // a new hand is a new turn
         }
 
@@ -1433,7 +1502,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             
             state.currentPlayerId = playerIds[currentIndex];
             state.turnState = TURN_STATE.AWAITING_DRAW;
-            state.turnStartTime = Date.now();
+            state.turnStartTime = netNow();
             state.turnNo = (state.turnNo || 0) + 1;
         }
 
@@ -1942,10 +2011,10 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 const playerAtPos = Object.values(players).find(p => p.position === i);
 
                 if (playerAtPos && this.gameState.gameStarted && this.gameState.currentPlayerId === playerAtPos.id && this.gameState.turnStartTime) {
-                    const timeLeft = Math.max(0, Math.ceil((this.gameState.turnDuration - ageOf(this.gameState.turnStartTime, `turn:${this.gameState.currentPlayerId}`)) / 1000));
+                    const timeLeft = Math.max(0, Math.ceil((this.gameState.turnDuration - stateAge(this.gameState.turnStartTime, `turn:${this.gameState.currentPlayerId}`)) / 1000));
                     slice.timerText.text = `(${timeLeft}s)`;
                 } else if (playerAtPos && playerAtPos.isDisconnected && playerAtPos.disconnectTime) {
-                    const timeLeft = Math.max(0, Math.ceil((DISCONNECT_TIMEOUT_MS - ageOf(playerAtPos.disconnectTime, `gone:${playerAtPos.id}`)) / 1000));
+                    const timeLeft = Math.max(0, Math.ceil((DISCONNECT_TIMEOUT_MS - stateAge(playerAtPos.disconnectTime, `gone:${playerAtPos.id}`)) / 1000));
                     slice.timerText.text = `(Disc: ${timeLeft}s)`;
                 } else {
                     slice.timerText.text = "";
@@ -1971,7 +2040,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 // Saved together with anything else this tick changes: a separate write followed by a
                 // re-read of the space (which may not show it yet) could put the old host back.
                 this.gameState.currentHostUid = scene.localUser.uid;
-                this.gameState.hostSince = now;
+                this.gameState.hostSince = netNow();
                 this.gameState.hostOpen = false;
                 stateChanged = true;
             }
@@ -1993,9 +2062,9 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 } else if (!isPresent && !player.isDisconnected) {
                     this.log(`Player ${userId} detected as gone, starting grace period.`);
                     player.isDisconnected = true;
-                    player.disconnectTime = now;
+                    player.disconnectTime = netNow();
                     stateChanged = true;
-                } else if (player.isDisconnected && player.disconnectTime && (ageOf(player.disconnectTime, `gone:${userId}`) >= DISCONNECT_TIMEOUT_MS)) {
+                } else if (player.isDisconnected && player.disconnectTime && (stateAge(player.disconnectTime, `gone:${userId}`) >= DISCONNECT_TIMEOUT_MS)) {
                     this.log(`Player ${userId} grace period expired. Removing.`);
                     this.applyGameLogic(this.gameState, "timeout-player", userId, player.name, { timedOutPlayerId: userId, playSound: true });
                     stateChanged = true;
@@ -2004,7 +2073,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
 
             // Turn timer logic
             if (this.gameState.gameStarted && this.gameState.currentPlayerId && this.gameState.turnStartTime) {
-                const timeElapsed = ageOf(this.gameState.turnStartTime, `turn:${this.gameState.currentPlayerId}`);
+                const timeElapsed = stateAge(this.gameState.turnStartTime, `turn:${this.gameState.currentPlayerId}`);
 
                 if (timeElapsed >= this.gameState.turnDuration) {
                     this.log(`Player ${this.gameState.currentPlayerId} timed out!`);
