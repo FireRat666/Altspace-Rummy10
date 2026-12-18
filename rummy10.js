@@ -34,7 +34,7 @@
         const users = scene.users || {};
         const state = game.gameState;
         const host = state && state.currentHostUid;
-        const now = Date.now();
+        const now = steadyNow(); // local timers only (never compared with saved times)
         const seated = Object.keys((state && state.players) || {}).filter(uid => users[uid]).sort();
         // Local timers: when this host started, and since when they've been sitting out.
         if (!game._hostWatch || game._hostWatch.uid !== host) game._hostWatch = { uid: host, since: now };
@@ -71,8 +71,8 @@
     const firstSeen = new Map();
     function ageOf(ts, event = '') {
         const key = `${event}|${ts}`;
-        if (!firstSeen.has(key)) firstSeen.set(key, Date.now());
-        return Date.now() - firstSeen.get(key);
+        if (!firstSeen.has(key)) firstSeen.set(key, steadyNow());
+        return steadyNow() - firstSeen.get(key);
     }
 
     // --- Shared internet time ---
@@ -87,10 +87,13 @@
     // answers the game falls back to the device's clock. One check is shared by every FireRat game on the page.
     const NET_TIME = (() => {
         const w = typeof window !== 'undefined' ? window : {};
-        if (w.__firerNetTime2) return w.__firerNetTime2;
+        if (w.__firerNetTime3) return w.__firerNetTime3;
         const mono = () => (typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : Date.now();
-        const clock = { synced: false, source: 'device', base: null, offset: 0 };
-        w.__firerNetTime2 = clock;
+        const clock = { synced: false, source: 'device', base: null, offset: 0, mono };
+        const listeners = new Set();
+        clock.onChange = fn => { listeners.add(fn); };
+        const changed = () => { for (const fn of listeners) { try { fn(); } catch (e) { console.error(e); } } };
+        w.__firerNetTime3 = clock;
         clock.now = () => clock.synced && clock.base ? clock.base.net + (mono() - clock.base.mono) : Date.now();
         // Asks one source; returns the internet time at the steady-clock moment the answer arrived (half the
         // round trip after the server read its clock).
@@ -134,18 +137,28 @@
             console.warn("No internet time: using this device's clock");
             return false;
         };
-        clock.ready = calibrate();
-        let checking = false;
+        let checking = true; // one lookup at a time, the first one included
+        let failures = 0, nextTry = 0;
+        const failed = () => { failures++; nextTry = mono() + Math.min(600000, 60000 * 2 ** (failures - 1)); };
+        clock.ready = calibrate().then(ok => { checking = false; if (!ok) failed(); changed(); return ok; });
         setInterval(async () => {
-            if (!clock.synced || checking) return;
-            const drift = Date.now() - (clock.base.wall + (mono() - clock.base.mono));
-            if (Math.abs(drift) < 2000) return;
+            if (checking) return;
+            if (clock.synced) {
+                const drift = Date.now() - (clock.base.wall + (mono() - clock.base.mono));
+                if (Math.abs(drift) < 2000) return;
+            } else if (mono() < nextTry) return;
             checking = true;
-            clock.synced = false; // until it answers again, everything is timed as without internet time
-            try { await calibrate(); } finally { checking = false; }
+            const was = clock.synced;
+            try {
+                if (await calibrate()) failures = 0;
+                else { clock.synced = false; failed(); } // the old answer is dropped only now
+            } finally { checking = false; }
+            if (was || clock.synced) changed();
         }, 60000);
         return clock;
     })();
+    // This device's steady clock (ms), for timing things locally: changing the device's clock doesn't move it.
+    const steadyNow = () => NET_TIME.mono();
     const netNow = () => Math.round(NET_TIME.now());
 
     // A time saved in the game state is internet time only if a copy of it is saved beside it under the same
@@ -171,8 +184,8 @@
     // when this device first saw it (ageOf).
     function savedAge(obj, key, event = '') {
         const t = obj ? obj[key] : 0;
-        if (netSaved(obj, key)) return Math.max(0, netNow() - t);
-        return ageOf(t, event);
+        const local = ageOf(t, event); // always started, so losing internet time later carries on from here
+        return netSaved(obj, key) ? Math.max(0, netNow() - t) : local;
     }
     // --- AI players ---
     // The host can add AI players (ids starting "ai-") before a game, and picks how well they play
@@ -412,7 +425,7 @@
             scene.On("space-state-changed", this.onSpaceStateChanged.bind(this));
             scene.On("user-left", this.onSpaceUserLeft.bind(this));
             this.sync();
-            this.readyTime = Date.now();
+            this.readyTime = steadyNow();
 
             setInterval(() => this.tick(), 1000);
         }
@@ -946,12 +959,13 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
         // as there is nothing else to go by. States saved before hostSince existed fall back to when this
         // client saw the host.
         hostChangeAge(state, host) {
-            if (!state.hostSince) return this._hostWatch && this._hostWatch.uid === host ? Date.now() - this._hostWatch.since : Infinity;
+            if (!state.hostSince) return this._hostWatch && this._hostWatch.uid === host ? steadyNow() - this._hostWatch.since : Infinity;
             const seen = savedAge(state, 'hostSince', `host:${host}`);
             // Saved as internet time: every device counts the same age, so it needs no fallback.
             if (netSaved(state, 'hostSince')) return seen;
             // The same tenure as at load: the same host and the same hostSince.
-            return `${host}|${state.hostSince}` === this._initialHostSince ? Math.max(seen, Date.now() - state.hostSince) : seen;
+            // (not a time saved as internet time while this device has none: this device's clock can't read it)
+            return `${host}|${state.hostSince}` === this._initialHostSince && state.hostSinceNet !== state.hostSince ? Math.max(seen, Date.now() - state.hostSince) : seen;
         }
 
         isHost() {
@@ -1023,7 +1037,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             // Start every timer's age on this device's clock as soon as it arrives (not only once a
             // display or the host looks at it), so a player who becomes host keeps the ages seen so far.
             const g = this.gameState;
-            if (g && g.turnStartTime) ageOf(g.turnStartTime, `turn:${g.currentPlayerId}`);
+            if (g && g.turnStartTime) ageOf(g.turnStartTime, `turn:${g.turnNo || 0}`);
             for (const p of Object.values((g && g.players) || {})) if (p.disconnectTime) ageOf(p.disconnectTime, `gone:${p.id}`);
             this.updateUI();
         }
@@ -1204,6 +1218,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                     break;
                 }
                 case "leave-game":
+                    if (!player && !(state.queue || []).some(q => q.id === userId)) return null; // not at the table or queued
                     if (state.queue) state.queue = state.queue.filter(q => q.id !== userId);
                     if (player) {
                         if (state.gameStarted && state.currentPlayerId === userId) {
@@ -1236,7 +1251,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                         state = this.initializeNewGame(state);
                         state.gameNo = (state.gameNo || 0) + 1;
                         this.triggerSound(state, "start");
-                    }
+                    } else return null; // refused (not the host, a game on, too few players): nothing written
                     break;
                 case "draw-deck":
                     if (player && state.currentPlayerId === userId && state.turnState === TURN_STATE.AWAITING_DRAW) {
@@ -1244,7 +1259,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                         state.turnState = TURN_STATE.AWAITING_PLAY_OR_DISCARD;
                         setNetTime(state, 'turnStartTime');
                         this.triggerSound(state, "draw_card");
-                    }
+                    } else return null; // not their turn to draw
                     break;
                 case "draw-discard":
                     if (player && state.currentPlayerId === userId && state.turnState === TURN_STATE.AWAITING_DRAW) {
@@ -1254,8 +1269,8 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                             state.turnState = TURN_STATE.AWAITING_PLAY_OR_DISCARD;
                             setNetTime(state, 'turnStartTime');
                             this.triggerSound(state, "draw_card");
-                        }
-                    }
+                        } else return null;
+                    } else return null; // not their turn to draw
                     break;
                 case "lay-down-round":
                     if (player && state.currentPlayerId === userId && state.turnState === TURN_STATE.AWAITING_PLAY_OR_DISCARD && !player.completedRoundThisHand) {
@@ -1270,8 +1285,9 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                             this.checkHandEmpty(state, player);
                         } else {
                             this.log("Invalid round lay down");
+                            return null;
                         }
-                    }
+                    } else return null;
                     break;
                 case "hit":
                     if (player && state.currentPlayerId === userId && state.turnState === TURN_STATE.AWAITING_PLAY_OR_DISCARD && player.completedRoundThisHand) {
@@ -1285,9 +1301,9 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                                 targetPlayer.laidDownCards[data.targetGroupIndex].push(cardToHit);
                                 this.triggerSound(state, "play_card");
                                 this.checkHandEmpty(state, player);
-                            }
-                        }
-                    }
+                            } else return null; // (a refused HIT isn't tried again on a later state)
+                        } else return null;
+                    } else return null;
                     break;
                 case "discard":
                     if (player && state.currentPlayerId === userId && state.turnState === TURN_STATE.AWAITING_PLAY_OR_DISCARD) {
@@ -1307,8 +1323,8 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                             if (!this.checkHandEmpty(state, player)) {
                                 this.nextTurn(state);
                             }
-                        }
-                    }
+                        } else return null;
+                    } else return null;
                     break;
                 case "timeout-player":
                     if (state.players[data.timedOutPlayerId]) {
@@ -1343,7 +1359,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                                 if (state.winner) this.triggerSound(state, "win");
                             }
                         }
-                    }
+                    } else return null; // already gone
                     break;
             }
 
@@ -1357,11 +1373,14 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             const queue = state.queue || [];
             state.queue = [];
             for (const q of queue) {
-                if (state.players[q.id] || !scene.users[q.id]) continue;
+                if (state.players[q.id]) continue;
+                // Not in the user list right now (it may still be filling in): they keep their place in the
+                // queue; the host takes out those who have really left (see driveHostLogic).
+                if (!scene.users[q.id]) { state.queue.push(q); continue; }
                 const used = Object.values(state.players).map(p => p.position);
                 let pos = 0;
                 while (used.includes(pos)) pos++;
-                if (pos >= MAX_PLAYERS) break;
+                if (pos >= MAX_PLAYERS) { state.queue.push(q); continue; } // table full: still queued
                 state.players[q.id] = {
                     id: q.id, name: q.name, hand: [], score: 0, position: pos,
                     currentRound: 1, completedRoundThisHand: false, laidDownCards: [], skipped: false
@@ -2044,7 +2063,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 const playerAtPos = Object.values(players).find(p => p.position === i);
 
                 if (playerAtPos && this.gameState.gameStarted && this.gameState.currentPlayerId === playerAtPos.id && this.gameState.turnStartTime) {
-                    const timeLeft = Math.max(0, Math.ceil((this.gameState.turnDuration - savedAge(this.gameState, 'turnStartTime', `turn:${this.gameState.currentPlayerId}`)) / 1000));
+                    const timeLeft = Math.max(0, Math.ceil((this.gameState.turnDuration - savedAge(this.gameState, 'turnStartTime', `turn:${this.gameState.turnNo || 0}`)) / 1000));
                     slice.timerText.text = `(${timeLeft}s)`;
                 } else if (playerAtPos && playerAtPos.isDisconnected && playerAtPos.disconnectTime) {
                     const timeLeft = Math.max(0, Math.ceil((DISCONNECT_TIMEOUT_MS - savedAge(playerAtPos, 'disconnectTime', `gone:${playerAtPos.id}`)) / 1000));
@@ -2066,7 +2085,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
 
         driveHostLogic() {
             // We're running this, so we're the host (see hostFor). Save it if the old host left.
-            const now = Date.now();
+            const now = steadyNow();
             let stateChanged = false;
             if (this.gameState.currentHostUid !== scene.localUser.uid) {
                 this.log(`Taking over as host from ${this.gameState.currentHostUid || 'nobody'}.`);
@@ -2106,7 +2125,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
 
             // Turn timer logic
             if (this.gameState.gameStarted && this.gameState.currentPlayerId && this.gameState.turnStartTime) {
-                const timeElapsed = savedAge(this.gameState, 'turnStartTime', `turn:${this.gameState.currentPlayerId}`);
+                const timeElapsed = savedAge(this.gameState, 'turnStartTime', `turn:${this.gameState.turnNo || 0}`);
 
                 if (timeElapsed >= this.gameState.turnDuration) {
                     this.log(`Player ${this.gameState.currentPlayerId} timed out!`);
@@ -2157,8 +2176,8 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             if (!isAIId(aiId) || !me) { this._aiStep = null; return false; }
             // turnStartTime makes each turn its own step, so every new turn gets its own delay.
             const key = `${aiId}|${state.turnStartTime}|${state.turnState}|${me.hand.length}|${state.discardPile.length}`;
-            if (!this._aiStep || this._aiStep.key !== key) this._aiStep = { key, at: Date.now() + 1000 + Math.random() * 1000 };
-            if (Date.now() < this._aiStep.at) return false;
+            if (!this._aiStep || this._aiStep.key !== key) this._aiStep = { key, at: steadyNow() + 1000 + Math.random() * 1000 };
+            if (steadyNow() < this._aiStep.at) return false;
             this._aiStep = null;
 
             const hard = state.aiLevel !== 'easy';
