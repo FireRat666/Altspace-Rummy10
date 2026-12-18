@@ -87,13 +87,13 @@
     // answers the game falls back to the device's clock. One check is shared by every FireRat game on the page.
     const NET_TIME = (() => {
         const w = typeof window !== 'undefined' ? window : {};
-        if (w.__firerNetTime3) return w.__firerNetTime3;
+        if (w.__firerNetTime4) return w.__firerNetTime4;
         const mono = () => (typeof performance !== 'undefined' && typeof performance.now === 'function') ? performance.now() : Date.now();
         const clock = { synced: false, source: 'device', base: null, offset: 0, mono };
         const listeners = new Set();
         clock.onChange = fn => { listeners.add(fn); };
         const changed = () => { for (const fn of listeners) { try { fn(); } catch (e) { console.error(e); } } };
-        w.__firerNetTime3 = clock;
+        w.__firerNetTime4 = clock;
         clock.now = () => clock.synced && clock.base ? clock.base.net + (mono() - clock.base.mono) : Date.now();
         // Asks one source; returns the internet time at the steady-clock moment the answer arrived (half the
         // round trip after the server read its clock).
@@ -138,22 +138,28 @@
             return false;
         };
         let checking = true; // one lookup at a time, the first one included
-        let failures = 0, nextTry = 0;
-        const failed = () => { failures++; nextTry = mono() + Math.min(600000, 60000 * 2 ** (failures - 1)); };
-        clock.ready = calibrate().then(ok => { checking = false; if (!ok) failed(); changed(); return ok; });
-        setInterval(async () => {
-            if (checking) return;
-            if (clock.synced) {
-                const drift = Date.now() - (clock.base.wall + (mono() - clock.base.mono));
-                if (Math.abs(drift) < 2000) return;
-            } else if (mono() < nextTry) return;
+        let failures = 0;
+        const lookup = async () => {
             checking = true;
             const was = clock.synced;
-            try {
-                if (await calibrate()) failures = 0;
-                else { clock.synced = false; failed(); } // the old answer is dropped only now
-            } finally { checking = false; }
+            let ok = false;
+            try { ok = await calibrate(); } finally { checking = false; }
+            if (ok) failures = 0;
+            else {
+                clock.synced = false; // the old answer (if any) is dropped only now
+                // Asked again after 1, 2, 4... minutes, at most every 10, by a timer of its own.
+                failures++;
+                setTimeout(() => { if (!checking && !clock.synced) lookup(); }, Math.min(600000, 60000 * 2 ** (failures - 1)));
+            }
             if (was || clock.synced) changed();
+            return ok;
+        };
+        clock.ready = lookup().then(ok => { if (!ok) changed(); return ok; });
+        // While it has the time, every minute: has the device's clock drifted from the steady clock?
+        setInterval(() => {
+            if (checking || !clock.synced) return;
+            const drift = Date.now() - (clock.base.wall + (mono() - clock.base.mono));
+            if (Math.abs(drift) >= 2000) lookup();
         }, 60000);
         return clock;
     })();
@@ -179,13 +185,25 @@
         const t = obj ? obj[key] : 0;
         return NET_TIME.synced && typeof t === 'number' && t > 0 && obj[key + 'Net'] === t;
     }
+    // The last internet-time age read for each timer, and when (steady clock): if internet time is lost, the
+    // timer carries on from that age instead of from when this device first saw it.
+    const lastNetAge = new Map();
+    function netAge(k, age) {
+        lastNetAge.set(k, { age, at: steadyNow() });
+        if (lastNetAge.size > 200) lastNetAge.delete(lastNetAge.keys().next().value);
+        return age;
+    }
+    function keptAge(k, local) {
+        const n = lastNetAge.get(k);
+        return n ? n.age + (steadyNow() - n.at) : local;
+    }
     // Age of a time saved in the game state (a turn's start, a disconnect, the host's start): by internet time
     // when it was saved as one and this device has it, so every player and a new host agree; otherwise from
     // when this device first saw it (ageOf).
     function savedAge(obj, key, event = '') {
         const t = obj ? obj[key] : 0;
-        const local = ageOf(t, event); // always started, so losing internet time later carries on from here
-        return netSaved(obj, key) ? Math.max(0, netNow() - t) : local;
+        const local = ageOf(t, event); // always started: a timer never read by internet time counts from here
+        return netSaved(obj, key) ? netAge(`${event}|${t}`, Math.max(0, netNow() - t)) : keptAge(`${event}|${t}`, local);
     }
     // --- AI players ---
     // The host can add AI players (ids starting "ai-") before a game, and picks how well they play
@@ -1092,6 +1110,13 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 if (data._intent === undefined) data = { ...data, _intent: (this._intentSeq = (this._intentSeq || 0) + 1) };
                 else if (data._intent !== this._intentSeq) return;
             }
+            // JOIN is for the next game to start after it was pressed: retried during the game on then and the lobby
+            // after it, but not once that next game has started (it would join the one after).
+            if (action === "join-game") {
+                const no = currentSpaceState.gameNo || 0;
+                if (data._game === undefined) data = { ...data, _game: no };
+                else if (no > data._game + 1 || (no === data._game + 1 && currentSpaceState.gameStarted)) return;
+            }
             // START: a retry only while the game it was meant to start hasn't started (gameNo counts starts).
             if (action === "start-game") {
                 const gen = currentSpaceState.gameNo || 0;
@@ -1247,6 +1272,8 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                     }
                     break;
                 case "start-game":
+                    // Those waiting in the queue who are here sit down first, so they are dealt in.
+                    if (this.isHost() && (!state.gameStarted || state.winner) && state.queue && state.queue.length) this.seatQueue(state);
                     if (this.isHost() && (!state.gameStarted || state.winner) && Object.keys(state.players).length >= 2) {
                         state = this.initializeNewGame(state);
                         state.gameNo = (state.gameNo || 0) + 1;
