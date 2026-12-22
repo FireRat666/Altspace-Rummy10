@@ -971,19 +971,17 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             return false;
         }
 
-        // How long ago the host changed. Players' clocks can disagree, so it is counted on this device's
-        // clock from when this device saw the change (hostFor notes it every tick). Only the host change
-        // that was already there when this device loaded (a reload) uses hostSince, the writer's clock,
-        // as there is nothing else to go by. States saved before hostSince existed fall back to when this
-        // client saw the host.
+        // How long ago the host changed: by internet time when hostSince was saved as one, else on this device's
+        // clock from when this device saw the change (hostFor notes it every tick), as players' clocks can
+        // disagree. States saved before hostSince existed fall back to when this client saw the host.
         hostChangeAge(state, host) {
             if (!state.hostSince) return this._hostWatch && this._hostWatch.uid === host ? steadyNow() - this._hostWatch.since : Infinity;
             const seen = savedAge(state, 'hostSince', `host:${host}`);
             // Saved as internet time: every device counts the same age, so it needs no fallback.
             if (netSaved(state, 'hostSince')) return seen;
-            // The same tenure as at load: the same host and the same hostSince.
-            // (not a time saved as internet time while this device has none: this device's clock can't read it)
-            return `${host}|${state.hostSince}` === this._initialHostSince && state.hostSinceNet !== state.hostSince ? Math.max(seen, Date.now() - state.hostSince) : seen;
+            // Else from when this device first saw it (on the steady clock), also for the tenure already there when
+            // this device loaded: the writer's clock can't be compared with this one.
+            return seen;
         }
 
         isHost() {
@@ -1111,11 +1109,12 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 else if (data._intent !== this._intentSeq) return;
             }
             // JOIN is for the next game to start after it was pressed: retried during the game on then and the lobby
-            // after it, but not once that next game has started (it would join the one after).
+            // after it (ending a game doesn't count up gameNo), but not once a later game has started, also after
+            // that one has ended (it would join the one after).
             if (action === "join-game") {
                 const no = currentSpaceState.gameNo || 0;
                 if (data._game === undefined) data = { ...data, _game: no };
-                else if (no > data._game + 1 || (no === data._game + 1 && currentSpaceState.gameStarted)) return;
+                else if (no > data._game) return;
             }
             // START: a retry only while the game it was meant to start hasn't started (gameNo counts starts).
             if (action === "start-game") {
@@ -1175,9 +1174,11 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 case "add-ai":
                     // The id is chosen once per press, so a retry of a write that did land adds no second AI.
                     const newId = (data && typeof data.id === 'string' && isAIId(data.id)) ? data.id : AI_PREFIX + Math.random().toString(36).slice(2, 8);
+                    // People waiting in the queue come first: those here sit down now, the others keep their place.
+                    if (this.isHost() && !state.gameStarted && state.queue && state.queue.length) this.seatQueue(state);
                     // aiAdded: ids already added (kept for the last few), so a late retry of an add whose AI
                     // has since been removed doesn't bring it back.
-                    if (this.isHost() && !state.players[newId] && !(state.aiAdded || []).includes(newId) && (!state.gameStarted || state.winner) && Object.keys(state.players).length < MAX_PLAYERS) {
+                    if (this.isHost() && !state.players[newId] && !(state.aiAdded || []).includes(newId) && (!state.gameStarted || state.winner) && Object.keys(state.players).length + (state.queue || []).length < MAX_PLAYERS) {
                         state.aiAdded = [...(state.aiAdded || []).slice(-9), newId];
                         const taken = new Set(Object.values(state.players).map(p => p.name));
                         let n = 1;
@@ -1211,7 +1212,14 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                         delete state.players[aiSeat];
                         state.players[userId] = { ...ai, id: userId, name: userName };
                         delete state.players[userId].ai;
-                        if (state.currentPlayerId === aiSeat) state.currentPlayerId = userId;
+                        if (state.currentPlayerId === aiSeat) {
+                            state.currentPlayerId = userId;
+                            // Their turn starts now: the time the AI used isn't held against them.
+                            if (state.gameStarted && !state.winner) {
+                                setNetTime(state, 'turnStartTime');
+                                state.turnNo = (state.turnNo || 0) + 1;
+                            }
+                        }
                         this.triggerSound(state, "join");
                         break;
                     }
@@ -1226,11 +1234,16 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                         }
                     }
                     if (!player && !state.gameStarted) {
+                        // The queue sits down first (we too, if we're in it); a place kept for someone queued who
+                        // isn't in the user list yet stays theirs.
+                        if (state.queue && state.queue.length) this.seatQueue(state);
+                        if (state.players[userId]) { this.triggerSound(state, "join"); joined = true; }
                         let availablePos = 0;
                         const usedPositions = Object.values(state.players).map(p => p.position);
                         while (usedPositions.includes(availablePos)) availablePos++;
+                        const kept = (state.queue || []).filter(q => q.id !== userId).length;
 
-                        if (availablePos < MAX_PLAYERS) {
+                        if (!joined && availablePos < MAX_PLAYERS && Object.keys(state.players).length + kept < MAX_PLAYERS) {
                             state.players[userId] = {
                                 id: userId, name: userName, hand: [], score: 0, position: availablePos,
                                 currentRound: 1, completedRoundThisHand: false, laidDownCards: [], skipped: false
@@ -2166,6 +2179,12 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             const queue = this.gameState.queue || [];
             const stillHere = queue.filter(q => scene.users[q.id] || q.id === scene.localUser.uid);
             if (this.readyTime && now - this.readyTime >= HOST_GRACE_MS && stillHere.length !== queue.length) { this.gameState.queue = stillHere; stateChanged = true; }
+            // No game on and someone queued is here now (they weren't in the user list when the game ended): sit them down.
+            const waiting = this.gameState.queue || [];
+            if (this.readyTime && now - this.readyTime >= HOST_GRACE_MS && !this.gameState.gameStarted && Object.keys(this.gameState.players || {}).length < MAX_PLAYERS && waiting.some(q => scene.users[q.id] && !this.gameState.players[q.id])) {
+                this.seatQueue(this.gameState);
+                stateChanged = true;
+            }
 
             if (this.driveAI(this.gameState)) stateChanged = true;
 
