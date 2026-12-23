@@ -310,18 +310,125 @@
         return f * f;
     }
 
+    // Deletes an object and everything in it. The SDK's page takes only the object itself off its list and
+    // keeps all its children, so without this the list would grow with every rebuild.
+    function destroyTree(obj) {
+        try {
+            const inside = new Map(); // each object's children
+            for (const o of Object.values(obj.scene.objects)) {
+                const id = String(o.parent);
+                if (inside.has(id)) inside.get(id).push(o);
+                else inside.set(id, [o]);
+            }
+            const forget = parent => {
+                const id = String(parent.unityId);
+                const children = parent.unityId ? inside.get(id) : null;
+                if (!children) return;
+                inside.delete(id);
+                for (const o of children) {
+                    forget(o);
+                    o.Destroy(true); // off the page's list only: Unity deletes it along with obj
+                }
+            };
+            forget(obj);
+        } catch (e) { console.warn("Could not clear a deleted object's children", e); }
+        obj.Destroy();
+    }
+
+    // --- Deleting the table when far away ---
+    // Beyond `cull-distance` metres the whole table is deleted (its objects and UI panels), and it is
+    // built again when the player comes back, so a game nobody is near costs next to nothing. It is
+    // never shrunk to nothing instead: the SDK drops a panel whose scale is 0. The game logic and the
+    // host duties keep running meanwhile; nothing in them may need the panels.
+    function distanceSwitch(game) {
+        const head = headTracker();
+        const c = game.parseVector3(game.params.position);
+        const centre = { x: c.x, y: c.y + 1, z: c.z }; // table height
+        const far = game.params.cullDistance;
+        let busy = false; // one change at a time: a player may turn round while the table is being built
+        let retryAt = 0;
+        const distance = () => {
+            const p = head.markerPos || head.posePos;
+            return p ? Math.hypot(p.x - centre.x, p.y - centre.y, p.z - centre.z) : null;
+        };
+        const show = async () => {
+            try {
+                await game.buildEnvironment();
+            } catch (err) {
+                await deleteTable(game); // whatever was built of it
+                retryAt = steadyNow() + 10000;
+                throw err;
+            }
+            game.culled = false;
+            if (game.gameState) game.updateUI();
+        };
+        const check = async () => {
+            const d = distance();
+            if (busy || d === null || steadyNow() < retryAt) return;
+            if (game.culled ? d >= far : d <= far + 1) return;
+            busy = true;
+            try {
+                if (game.culled) {
+                    await show();
+                    game.log(`Table built (${d.toFixed(1)} m away).`);
+                } else {
+                    await deleteTable(game);
+                    game.log(`Table deleted (${d.toFixed(1)} m away).`);
+                }
+            } catch (err) {
+                console.warn("Building or deleting the table failed", err);
+            } finally {
+                busy = false;
+            }
+        };
+        return {
+            // Builds the table, unless the player is far from it. Their position can take a moment to
+            // arrive; if it doesn't, the table is built anyway.
+            async start() {
+                game.culled = true;
+                if (far > 0) {
+                    for (let i = 0; i < 20 && distance() === null; i++) await new Promise(r => setTimeout(r, 250));
+                    setInterval(check, 1000);
+                    if (distance() > far) return;
+                }
+                busy = true;
+                try { await show(); }
+                catch (err) {
+                    console.error("Building the table failed", err);
+                    if (!(far > 0)) setTimeout(() => show().catch(e => console.error("Building the table failed", e)), 10000);
+                }
+                finally { busy = false; }
+            }
+        };
+    }
+
+    // Deletes the table. The panels' elements go first, one by one: deleting only the object leaves
+    // them all in the page's list of elements, which would grow with every rebuild.
+    async function deleteTable(game) {
+        const { ui, root } = game;
+        game.culled = true;
+        game.ui = game.emptyUI();
+        game.root = null;
+        game.isConfirmationDialogOpen = false;
+        game.confirmCallback = null;
+        if (game.onTableDeleted) game.onTableDeleted();
+        // Things still being added to the old table finish first, so none are left behind.
+        await Promise.race([
+            Promise.allSettled([game._infoButton, ...ui.slices.map(s => s.handBusy)]),
+            new Promise(r => setTimeout(r, 8000))
+        ]);
+        for (const el of [...ui.slices.flatMap(s => [s.sRoot, s.hRoot]), ui.centralPanel && ui.centralPanel.rootEl]) {
+            try { if (el) el.Destroy(); } catch (err) { console.warn("Deleting a panel failed", err); }
+        }
+        await new Promise(r => setTimeout(r, 60)); // let the elements go before their panels do
+        if (root) destroyTree(root);
+    }
+
     class Rummy10Game {
         constructor() {
             this.gameState = null;
             this.selectedCardIds = []; // Allow multi-select
-            this.ui = {
-                slices: [],
-                centralPanel: null,
-                confirmButtonsRow: null,
-                hitTargetModal: null,
-                skipTargetModal: null,
-                tableViews: [] // For showing laid down rounds
-            };
+            this.ui = this.emptyUI();
             this.isConfirmationDialogOpen = false;
             this.confirmCallback = null;
             this.isMuted = false;
@@ -342,6 +449,7 @@
                 volume: parseFloat(getParam("sound-volume", "0.4")), // 0-1; 0 = no sounds
                 soundNear: parseFloat(getParam("sound-near", "2.5")), // metres: full volume within this
                 soundFar: parseFloat(getParam("sound-far", "10")), // metres: silent from here
+                cullDistance: parseFloat(getParam("cull-distance", "20")), // metres: the table is deleted beyond this (0 = never)
                 rotation: getParam("rotation", "0 0 0"),
                 instance: getParam("instance", "demo-rummy10"),
                 debug: getParam("debug", "false") === "true"
@@ -349,6 +457,7 @@
             if (isNaN(this.params.volume)) this.params.volume = 0.4;
             if (isNaN(this.params.soundNear)) this.params.soundNear = 2.5;
             if (isNaN(this.params.soundFar)) this.params.soundFar = 10;
+            if (isNaN(this.params.cullDistance)) this.params.cullDistance = 20;
             this.stateKey = this.params.instance;
         }
 
@@ -378,6 +487,18 @@
             }
 
             return lines.join('\n');
+        }
+
+        // The panels and buttons while there is no table (see deleteTable).
+        emptyUI() {
+            return {
+                slices: [],
+                centralPanel: null,
+                confirmButtonsRow: null,
+                hitTargetModal: null,
+                skipTargetModal: null,
+                tableViews: [] // For showing laid down rounds
+            };
         }
 
         parseVector3(str) {
@@ -437,8 +558,7 @@
             }
 
             this.log("Initializing Rummy 10 Game...");
-            await this.buildEnvironment();
-            headTracker(); // start following the head for sound distance
+            await distanceSwitch(this).start(); // also starts following the head, for sound distance
 
             scene.On("space-state-changed", this.onSpaceStateChanged.bind(this));
             scene.On("user-left", this.onSpaceUserLeft.bind(this));
@@ -471,7 +591,7 @@
             }
 
             await this.buildCentralUI();
-            this.addInfoButton(); // not awaited: the game doesn't wait for the button
+            this._infoButton = this.addInfoButton(); // not awaited: the game doesn't wait for the button
             this.log("Environment built.");
         }
 
@@ -659,7 +779,7 @@
                 setTimeout(() => resolve(window.FireGameInfo || null), 5000);
                 document.head.appendChild(s);
             });
-            if (!gameInfo) return;
+            if (!gameInfo || this.ui.centralPanel !== c) return; // (or the table was deleted meanwhile)
             try {
                 await gameInfo.attach({
                     panel: c.panel, root: c.rootEl, anchor: c.obj, anchorScale: 0.15,
@@ -719,7 +839,7 @@
             });
             this.ui.aiLevelBtn = await createBtn(buttonsRow, "AI: HARD", "#7b1fa2", () =>
                 this.sendAction("set-ai-level", { level: this.gameState && this.gameState.aiLevel === 'easy' ? 'hard' : 'easy', rev: ((this.gameState && this.gameState.aiLevelRev) || 0) + 1 }));
-            this.ui.muteBtn = await createBtn(buttonsRow, "🔊", "#607D8B", () => {
+            this.ui.muteBtn = await createBtn(buttonsRow, this.isMuted ? "🔇" : "🔊", "#607D8B", () => {
                 this.isMuted = !this.isMuted;
                 this.ui.muteBtn.text = this.isMuted ? "🔇" : "🔊";
             });
@@ -939,7 +1059,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             this.updateHostButton(button);
         }
         updateHostButton(button) {
-            if (!button || Date.now() < (this._hostBtnMsgUntil || 0)) return;
+            if (!button || this.culled || Date.now() < (this._hostBtnMsgUntil || 0)) return;
             const open = !!(this.gameState && this.gameState.hostOpen);
             const text = this.isSavedHost() ? (open ? "KEEP HOST" : "GIVE UP HOST") : (open ? "TAKE HOST" : "CLAIM HOST");
             if (button.text !== text) button.text = text;
@@ -1899,6 +2019,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
         }
 
         updateUI() {
+            if (this.culled) return;
             this.updateHostButton(this.ui.claimHostBtn);
             if (!this.gameState || !this.gameState.players || !scene.localUser) return;
             const players = this.gameState.players;
@@ -2094,6 +2215,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
         }
 
         updateTimerDisplay() {
+            if (this.culled) return;
             if (!this.gameState || !this.gameState.players || !scene.localUser) return;
             const players = this.gameState.players;
 
@@ -2115,7 +2237,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
         }
 
         tick() {
-            if (!this.gameState || !this.ui.centralPanel) return;
+            if (!this.gameState || !scene.localUser) return;
             
             this.updateTimerDisplay();
             
