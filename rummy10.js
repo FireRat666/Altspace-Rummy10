@@ -1002,6 +1002,7 @@ After laying down your Round, try to "go out" (empty your hand) as fast as possi
 Hitting is adding valid cards to any laid down Round (e.g. adding a '4' to a set of 4s). 
 
 The first person to go out ends the round. 
+The next hand starts one seat further round the table. 
 Everyone who successfully laid down a Round advances to the next Round! If you failed to lay down, you must try that Round again.
 
 <color=#ffcc00><b>SPECIAL CARDS</b></color>
@@ -1688,7 +1689,12 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 state.gameStarted = false;
                 this.triggerSound(state, "win");
             } else {
-                // Next hand
+                // Next hand: the start moves on one seat round the table, whoever ended this one.
+                const seated = Object.values(state.players).sort((a, b) => a.position - b.position);
+                const last = state.handStarter === undefined ? -1 : state.handStarter;
+                const starter = seated.find(p => p.position > last) || seated[0];
+                state.currentPlayerId = starter.id;
+                state.handStarter = starter.position;
                 this.initializeNewHand(state);
             }
         }
@@ -1707,6 +1713,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             });
 
             state.currentPlayerId = playerIds[0]; // (before the deal: a SKIP turned up skips this player)
+            state.handStarter = state.players[playerIds[0]].position; // the seat that started this hand
             this.initializeNewHand(state);
             return state;
         }
