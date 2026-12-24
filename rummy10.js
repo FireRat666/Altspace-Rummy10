@@ -1604,6 +1604,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
 
         initializeNewGame(state) {
             state.gameStarted = true;
+            state.stopReason = null; // a game is on: the last stop's reason is no longer news
             this.setWinner(state, null);
             state.turnStartTime = null;
             state.turnDuration = TURN_DURATION;
@@ -2057,11 +2058,13 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 this.ui.variationBtn.SetStyles({ display: userIsHost ? 'flex' : 'none' });
                 this.ui.variationBtn.text = `MODE: ${this.gameState.gameVariation}`;
                 if (numPlayers < 2) {
-                    this.ui.statusLabel.text = `Waiting for players... (${numPlayers}/2 joined)`;
+                    this.ui.statusLabel.text = `${this.gameState.stopReason ? `${this.gameState.stopReason}\n` : ''}Waiting for players... (${numPlayers}/2 joined)`;
                     this.ui.statusLabel.SetStyles({ display: 'flex' });
                     this.ui.dealBtn.SetStyles({ display: 'none' });
                 } else {
-                    this.ui.statusLabel.SetStyles({ display: 'none' });
+                    // Why the last game stopped, if nobody won it
+                    if (this.gameState.stopReason) this.ui.statusLabel.text = this.gameState.stopReason;
+                    this.ui.statusLabel.SetStyles({ display: this.gameState.stopReason ? 'flex' : 'none' });
                     this.ui.dealBtn.SetStyles({ display: userIsHost ? 'flex' : 'none' });
                 }
             } else {
@@ -2308,6 +2311,18 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 stateChanged = true;
             }
 
+            // Only AI players are left in the game and someone here is waiting to play: stop it and sit them down.
+            const g = this.gameState;
+            const seated = Object.keys(g.players || {});
+            if (g.gameStarted && !g.winner && seated.length && seated.every(isAIId) && (g.queue || []).some(q => scene.users[q.id])) {
+                g.gameStarted = false;
+                g.currentPlayerId = null;
+                g.turnStartTime = null;
+                g.stopReason = "Game stopped: only AI players were left";
+                this.seatQueue(g);
+                stateChanged = true;
+            }
+
             if (this.driveAI(this.gameState)) stateChanged = true;
 
             if (stateChanged) {
@@ -2370,8 +2385,9 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             if (!me.completedRoundThisHand) {
                 const combo = this.findValidRoundCombination(me.hand, me.currentRound);
                 if (combo) return act("lay-down-round", { cardIds: combo.flat().map(c => c.id) });
-            } else if (hard) {
-                // Then play off cards on any laid-down group they fit (keeping one to discard).
+            } else if (hard || Math.random() < 0.5) {
+                // Then play off cards on any laid-down group they fit (keeping one to discard). An easy AI
+                // often doesn't notice that it can, but does so often enough to go out in the end.
                 for (const card of me.hand) {
                     if (card.type === 'skip' || me.hand.length <= 1) continue;
                     for (const target of Object.values(state.players)) {
