@@ -9,6 +9,9 @@ To try it, open <https://rummy10.firer.at> in Altspace or Banter.
 ## Features
 
 - Hands and turns handled for you
+- AI players (easy or hard) to fill the table or play alone
+- Three modes: standard, everyone advances each hand, and even rounds only
+- A queue: anyone who joins during a game plays in the next one, or takes an AI player's seat when the table is full
 - Host migration and disconnect handling
 - An (i) button on the panel: who made the game, a link to its guide page, and a Donate button
 
