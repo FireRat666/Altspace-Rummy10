@@ -1615,8 +1615,8 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 state.players[id].currentRound = (state.gameVariation === GAME_VARIATIONS.EVENS_ONLY) ? 2 : 1;
             });
 
+            state.currentPlayerId = playerIds[0]; // (before the deal: a SKIP turned up skips this player)
             this.initializeNewHand(state);
-            state.currentPlayerId = playerIds[0]; 
             return state;
         }
 
@@ -1637,11 +1637,10 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
 
             // Start discard pile
             let firstCard = state.deck.shift();
-            // If dealer starts with skip, first player is skipped
-            if (firstCard.type === "skip") {
-                state.players[playerIds[0]].skipped = true;
-            }
             state.discardPile.push(firstCard);
+            // A SKIP turned up skips the player who would start: the turn goes on to the next one.
+            // (It used to mark the first player in the list, who might be someone else and still started.)
+            if (firstCard.type === "skip" && state.players[state.currentPlayerId]) this.nextTurn(state);
             setNetTime(state, 'turnStartTime');
             state.turnNo = (state.turnNo || 0) + 1; // a new hand is a new turn
         }
@@ -1680,7 +1679,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                     const currentTopCard = state.discardPile.pop();
                     state.deck = state.discardPile.filter(c => c.type !== "skip"); // Skips shouldn't be reshuffled into deck
                     this.shuffleDeck(state.deck);
-                    state.discardPile = [currentTopCard];
+                    state.discardPile = currentTopCard ? [currentTopCard] : []; // (none if the last one was just taken)
                     if (state.deck.length === 0) break;
                 }
                 player.hand.push(state.deck.shift());
