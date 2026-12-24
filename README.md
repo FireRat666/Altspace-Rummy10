@@ -26,6 +26,7 @@ In a Creator SDK world, add an empty GameObject at the origin, click **Add Compo
   rotation="0 0 0"
   sound-volume="0.4"
   sound-near="2.5"
+  cull-distance="20"
   sound-far="10"
   debug="false">
   <bs-gizmo type="position" attribute="position"/>
@@ -62,6 +63,7 @@ For more than one table in a space, give each one its own `instance`:
 | `sound-volume` |  | `0.4` | Volume of the sound effects, from `0` to `1`, heard at full strength near the table. `0` turns them off. |
 | `sound-near` |  | `2.5` | Distance in metres from the table within which the sounds play at full volume. |
 | `sound-far` |  | `10` | Distance in metres at which the sounds have faded out completely, so people elsewhere in the world aren't disturbed. |
+| `cull-distance` |  | `20` | Metres from the table beyond which the game switches itself off for you, so it costs nothing, and back on when you come within a metre less. The game keeps going meanwhile and is up to date when you return. `0` keeps it always on. |
 | `position` |  | `0 0 0` | Table position (x y z). |
 | `rotation` |  | `0 0 0` | Table rotation in degrees (x y z). |
 | `debug` |  | `false` | `true` logs extra detail to the console. |
