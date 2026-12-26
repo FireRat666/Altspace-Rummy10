@@ -10,6 +10,9 @@
     // After each hand the result shows for this long before the next is dealt (the host can skip it).
     const HAND_PAUSE_MS = 20000;
 
+    // The wins and losses kept in the space state: at most this many people.
+    const BOARD_SIZE = 20;
+
     // --- Host ---
     // One person, the host, runs the timers, kicks and automatic steps. When the host leaves the
     // space (or none is set), the next host is the connected player in the game with the lowest uid,
@@ -1862,6 +1865,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
 
             if (winnerId) {
                 this.setWinner(state, winnerId);
+                this.countResult(state);
                 state.gameStarted = false;
                 this.triggerSound(state, "win");
             } else {
@@ -2026,6 +2030,27 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
         setWinner(state, id) {
             state.winner = id || null;
             state.winnerName = id && state.players[id] ? state.players[id].name : null;
+        }
+
+        // Adds a finished game to the wins and losses. They're part of the saved game, so they go when the space
+        // state does (24 hours after its last change). AIs aren't counted, nor is a person an AI was playing for.
+        countResult(state) {
+            const board = state.board || {};
+            const now = Object.values(state.players).filter(p => !isAIId(p.id));
+            for (const p of now) {
+                const { w = 0, l = 0 } = board[p.id] || {};
+                board[p.id] = { n: p.name.slice(0, 24), w: w + (p.id === state.winner ? 1 : 0), l: l + (p.id === state.winner ? 0 : 1) };
+            }
+            // Full: those with the fewest games make room, though not for someone who has just played.
+            const extra = Object.keys(board).filter(id => !now.some(p => p.id === id)).sort((a, b) => (board[a].w + board[a].l) - (board[b].w + board[b].l));
+            while (Object.keys(board).length > BOARD_SIZE && extra.length) delete board[extra.shift()];
+            state.board = board;
+        }
+
+        boardText(board) {
+            const rows = Object.values(board || {}).sort((a, b) => b.w - a.w || a.l - b.l);
+            if (!rows.length) return "";
+            return `<color=#ffcc00>WINS AND LOSSES</color>\n` + rows.map((r, i) => `${i + 1}. ${r.n}: ${r.w} won, ${r.l} lost`).join("\n");
         }
 
         validateHit(card, targetGroups, groupIndex, targetRound) {
@@ -2469,7 +2494,8 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 }
                 if (!hasLaidDown) {
                     const result = this.gameState.handResult; // between hands, and after the last one
-                    tableText = result ? this.handResultText(result) : "No rounds laid down yet.";
+                    const board = this.gameState.gameStarted ? "" : this.boardText(this.gameState.board); // between games
+                    tableText = [result ? this.handResultText(result) : "", board].filter(Boolean).join("\n\n") || "No rounds laid down yet.";
                 }
                 this.ui.tableLabel.text = tableText;
             }
