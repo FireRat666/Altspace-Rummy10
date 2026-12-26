@@ -1138,7 +1138,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
   • <b>Wild Cards:</b> 25 points
 
 <color=#ffcc00><b>LEAVING</b></color>
-If you leave during a game or run out of time, an AI plays on with your hand. Press <b>TAKE BACK YOUR SEAT</b> to carry on. The host can remove it with <b>KICK AI</b>.`;
+If you leave during a game or run out of time, an AI plays on with your hand. Press <b>TAKE BACK YOUR SEAT</b> to carry on. The host can remove it with <b>KICK AI</b>, and at a full table a new player can take the seat if no other AI's seat is left.`;
             rulesText.SetStyles({ 
                 color: 'white', fontSize: '28px', whiteSpace: 'normal', 
                 backgroundColor: 'rgba(0,0,0,0)', width: '99%',
@@ -1541,8 +1541,9 @@ If you leave during a game or run out of time, an AI plays on with your hand. Pr
                         this.triggerSound(state, "join");
                         break;
                     }
-                    // (not the seat an AI is keeping for someone who left: only they, or a kick by the host, end that)
-                    const aiSeat = Object.keys(state.players).find(id => isAIId(id) && !state.players[id].standInFor);
+                    // (an AI playing for someone who left goes last: they may come back, but the seat is taken when no other is left)
+                    const aiSeats = Object.keys(state.players).filter(isAIId);
+                    const aiSeat = aiSeats.find(id => !state.players[id].standInFor) || aiSeats[0];
                     const others = (state.queue || []).filter(q => q.id !== userId).length;
                     if (!player && aiSeat && Object.keys(state.players).length + (state.gameStarted ? others : 0) >= MAX_PLAYERS) {
                         // Table full (counting those queued for the next game): take over an AI's seat, with its hand, round and laid-down cards.
@@ -2428,7 +2429,7 @@ If you leave during a game or run out of time, an AI plays on with your hand. Pr
             // No place: the table is full with no AI seat to take, or (during a game) the table and the
             // queue for the next game together are full.
             const nPlayers = Object.keys(players).length;
-            const hasAISeat = Object.keys(players).some(id => isAIId(id) && !players[id].standInFor);
+            const hasAISeat = Object.keys(players).some(isAIId);
             const allTaken = nPlayers + (this.gameState.gameStarted ? queue.length : 0) >= MAX_PLAYERS;
             const noPlace = allTaken && !hasAISeat;
             const myStandIn = this.gameState.gameStarted && !isPlaying ? this.standInOf(this.gameState, localUid) : null;
