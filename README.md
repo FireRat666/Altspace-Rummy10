@@ -16,7 +16,7 @@ To try it, open <https://rummy10.firer.at> in Altspace or Banter.
 - Sort your hand by number or color, and see what each laid-down group takes
 - The result of each hand shows before the next is dealt; the host can skip the wait
 - An AI plays on for anyone who leaves during a game; they can take their seat back, and the host can kick the AI out
-- Wins and losses, kept in the space's shared state (which lasts 24 hours after its last change)
+- Wins and losses of games played to the end, for up to 20 people (older records may make room when someone else finishes a game), kept in the space's shared state (which lasts 24 hours after its last change)
 - Host migration and disconnect handling
 - An (i) button on the panel: who made the game, a link to its guide page, and a Donate button
 

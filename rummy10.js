@@ -602,7 +602,7 @@
             const standIn = g && uid ? this.standInOf(g, uid) : null;
             if (standIn && standIn.why === "time" && !this._toldStandIn) this.toast("Rummy 10: you ran out of time, so an AI is playing your hand. You can take your seat back at the table.");
             this._toldStandIn = !!standIn;
-            if (!g || !uid || !g.gameStarted || g.winner || g.currentPlayerId !== uid) return;
+            if (!g || !uid || !g.gameStarted || g.winner || g.currentPlayerId !== uid || this.pauseLeft(g) !== null) return;
             const turn = `${g.gameNo || 0}|${g.turnNo || 0}`;
             if (this._noticedTurn === turn) return;
             this._noticedTurn = turn;
@@ -726,6 +726,8 @@
                     console.warn("[Rummy10 Banter] The hand panel could not be built or deleted:", err);
                     slice.handRetryAt = Date.now() + 5000;
                     await this.deleteHand(slice).catch(() => { });
+                    // Try again then, if this is still the table (updateUI decides whether the panel is still wanted).
+                    setTimeout(() => { if (this.ui.slices[index] === slice) this.updateUI(); }, Math.max(0, slice.handRetryAt - Date.now()) + 50);
                 }
                 slice.handBusy = null;
                 if (done && this.ui.slices[index] === slice) this.updateUI();
@@ -1370,6 +1372,7 @@ If you leave during a game or run out of time, an AI plays on with your hand. Pr
             // display or the host looks at it), so a player who becomes host keeps the ages seen so far.
             const g = this.gameState;
             if (g && g.turnStartTime) ageOf(g.turnStartTime, `turn:${g.turnNo || 0}`);
+            if (g && g.allLeftSince) ageOf(g.allLeftSince, `left:${g.gameNo || 0}`);
             if (g && g.pauseStart) ageOf(g.pauseStart, `pause:${g.handNo || 0}`);
             for (const p of Object.values((g && g.players) || {})) if (p.disconnectTime) ageOf(p.disconnectTime, `gone:${p.id}`);
         }
@@ -1448,6 +1451,7 @@ If you leave during a game or run out of time, an AI plays on with your hand. Pr
             }
             if (["draw-deck", "draw-discard", "discard", "hit", "lay-down-round"].includes(action)) {
                 if (!currentSpaceState.gameStarted || currentSpaceState.winner) return; // no game on (or it has ended): nothing to play
+                if (this.pauseLeft(currentSpaceState) !== null) return; // the last hand's result is still showing
                 const turn = `${currentSpaceState.currentPlayerId}|${currentSpaceState.turnNo}`;
                 if (data._turn === undefined) data = { ...data, _turn: turn };
                 else if (data._turn !== turn) return;
@@ -1618,8 +1622,8 @@ If you leave during a game or run out of time, an AI plays on with your hand. Pr
                     break;
                 case "next-hand":
                     // The host skips the rest of the pause. hand: the one it was pressed after, so a retry can't skip a later pause.
-                    if (this.isHost() && state.gameStarted && state.pauseStart && data.hand === state.handNo) {
-                        this.dealNextHand(state);
+                    if (this.isHost() && this.pauseLeft(state) !== null && data.hand === state.handNo) {
+                        this.endPause(state);
                     } else return null;
                     break;
                 case "draw-deck":
@@ -1734,7 +1738,7 @@ If you leave during a game or run out of time, an AI plays on with your hand. Pr
                                 state.gameStarted = false;
                                 state.pauseStart = null;
                                 this.setWinner(state, playerIds.length === 1 ? playerIds[0] : null);
-                                state.stopReason = `Game over: ${timedOutPlayer.name} was removed, so there weren't enough players to go on`;
+                                state.stopReason = `Game over: ${timedOutPlayer.name} was removed, so there weren't enough players to go on.\nIt doesn't count as a win or a loss.`;
                                 if (state.winner) this.triggerSound(state, "win");
                             }
                         }
@@ -1743,6 +1747,7 @@ If you leave during a game or run out of time, an AI plays on with your hand. Pr
             }
 
             if (!state.gameStarted) {
+                state.allLeftSince = null;
                 this.dropStandIns(state);
                 if (state.queue && state.queue.length) this.seatQueue(state); // game over: the queue sits down
             }
@@ -1760,6 +1765,7 @@ If you leave during a game or run out of time, an AI plays on with your hand. Pr
             const { ai, standInFor, why, ...seat } = state.players[fromId];
             delete state.players[fromId];
             state.players[to.id] = { ...seat, isDisconnected: false, disconnectTime: null, ...to };
+            if (!isAIId(to.id)) state.allLeftSince = null; // a person is playing again
             if (state.winner === fromId) state.winner = to.id;
             if (state.currentPlayerId === fromId) {
                 state.currentPlayerId = to.id;
@@ -1772,8 +1778,11 @@ If you leave during a game or run out of time, an AI plays on with your hand. Pr
         }
 
         // why: "left" (LEAVE GAME), "gone" (left the space) or "time" (ran out of time)
+        // A new id each time, so a late retry of a kick can't remove a later AI playing for the same person.
         addStandIn(state, uid, why) {
-            this.replacePlayer(state, uid, { id: `${AI_PREFIX}for-${uid}`, name: `${state.players[uid].name} (AI)`, ai: true, standInFor: uid, why });
+            this.replacePlayer(state, uid, { id: AI_PREFIX + Math.random().toString(36).slice(2, 8), name: `${state.players[uid].name} (AI)`, ai: true, standInFor: uid, why });
+            // The last person has left: the game stops ALL_LEFT_MS from now unless someone takes a seat (see driveHostLogic).
+            if (Object.keys(state.players).every(isAIId)) setNetTime(state, 'allLeftSince');
         }
 
         // The game is over: the AIs that were playing for people who left leave the table.
@@ -1874,29 +1883,34 @@ If you leave during a game or run out of time, an AI plays on with your hand. Pr
                 state.gameStarted = false;
                 this.triggerSound(state, "win");
             } else {
-                // Nobody's turn until the host deals the next hand (see driveHostLogic and "next-hand").
-                state.currentPlayerId = null;
-                state.turnStartTime = null;
+                // Next hand: the start moves on one seat round the table, whoever ended this one.
+                const seated = Object.values(state.players).sort((a, b) => a.position - b.position);
+                const last = state.handStarter === undefined ? -1 : state.handStarter;
+                const starter = seated.find(p => p.position > last) || seated[0];
+                state.currentPlayerId = starter.id;
+                state.handStarter = starter.position;
+                this.initializeNewHand(state);
+                // It's dealt already but held back while the result shows. So the saved game can always go on,
+                // also under a host whose older version doesn't know the pause.
+                state.handResult = result;
                 setNetTime(state, 'pauseStart');
                 this.triggerSound(state, "pass");
             }
         }
 
-        dealNextHand(state) {
-            // The start moves on one seat round the table, whoever ended the last hand.
-            const seated = Object.values(state.players).sort((a, b) => a.position - b.position);
-            const last = state.handStarter === undefined ? -1 : state.handStarter;
-            const starter = seated.find(p => p.position > last) || seated[0];
-            state.currentPlayerId = starter.id;
-            state.handStarter = starter.position;
-            this.initializeNewHand(state);
+        // The result has been shown: the first turn of the new hand starts now.
+        endPause(state) {
+            state.pauseStart = null;
+            state.handResult = null;
+            if (state.turnState === TURN_STATE.AWAITING_DRAW) setNetTime(state, 'turnStartTime');
             this.triggerSound(state, "draw_card");
         }
 
-        // The pause between two hands: ms left, or null when there's none.
+        // The pause between two hands: ms left, or null when there's none, it's over, or play has gone on already.
         pauseLeft(state) {
-            if (!state || !state.gameStarted || !state.pauseStart) return null;
-            return Math.max(0, HAND_PAUSE_MS - savedAge(state, 'pauseStart', `pause:${state.handNo || 0}`));
+            if (!state || !state.gameStarted || !state.pauseStart || state.turnState !== TURN_STATE.AWAITING_DRAW) return null;
+            const left = HAND_PAUSE_MS - savedAge(state, 'pauseStart', `pause:${state.handNo || 0}`);
+            return left > 0 ? left : null;
         }
 
         // The last hand's result, for the central panel.
@@ -2037,7 +2051,8 @@ If you leave during a game or run out of time, an AI plays on with your hand. Pr
             state.winnerName = id && state.players[id] ? state.players[id].name : null;
         }
 
-        // Adds a finished game to the wins and losses. They're part of the saved game, so they go when the space
+        // Adds a finished game to the wins and losses. Only games played to the end of Round 10 count, not ones that
+        // end because a player was removed (or the host could win by kicking the AIs). They're part of the saved game, so they go when the space
         // state does (24 hours after its last change). AIs aren't counted, nor is a person an AI was playing for.
         countResult(state) {
             const board = state.board || {};
@@ -2055,7 +2070,7 @@ If you leave during a game or run out of time, an AI plays on with your hand. Pr
         boardText(board) {
             const rows = Object.values(board || {}).sort((a, b) => b.w - a.w || a.l - b.l);
             if (!rows.length) return "";
-            return `<color=#ffcc00>WINS AND LOSSES</color>\n` + rows.map((r, i) => `${i + 1}. ${r.n}: ${r.w} won, ${r.l} lost`).join("\n");
+            return `<color=#ffcc00>WINS AND LOSSES (games played to the end)</color>\n` + rows.map((r, i) => `${i + 1}. ${r.n}: ${r.w} won, ${r.l} lost`).join("\n");
         }
 
         validateHit(card, targetGroups, groupIndex, targetRound) {
@@ -2403,7 +2418,8 @@ If you leave during a game or run out of time, an AI plays on with your hand. Pr
             this.checkTargetList();
 
             // The central panel says so too, on this player's own copy of it.
-            const myTurnNow = isPlaying && isMyTurn && this.gameState.gameStarted && !this.gameState.winner;
+            const paused = this.pauseLeft(this.gameState) !== null;
+            const myTurnNow = isPlaying && isMyTurn && this.gameState.gameStarted && !this.gameState.winner && !paused;
             this.ui.titleLabel.text = myTurnNow ? "YOUR TURN!" : "RUMMY 10";
             this.ui.titleLabel.SetStyles({ color: myTurnNow ? '#4CAF50' : 'white' });
 
@@ -2455,7 +2471,7 @@ If you leave during a game or run out of time, an AI plays on with your hand. Pr
                 this.ui.variationBtn.SetStyles({ display: 'none' });
             }
 
-            if (this.gameState.gameStarted && this.gameState.discardPile.length > 0) {
+            if (this.gameState.gameStarted && !paused && this.gameState.discardPile.length > 0) {
                 const topCard = this.gameState.discardPile[this.gameState.discardPile.length - 1];
                 this.ui.currentCard.label.text = this.getCardText(topCard);
                 this.ui.currentCard.container.SetStyles({ display: 'flex', backgroundColor: this.getCardColor(topCard) });
@@ -2498,14 +2514,13 @@ If you leave during a game or run out of time, an AI plays on with your hand. Pr
                     }
                 }
                 if (!hasLaidDown) {
-                    const result = this.gameState.handResult; // between hands, and after the last one
+                    const result = paused || !this.gameState.gameStarted ? this.gameState.handResult : null; // between hands, and after the last one
                     const board = this.gameState.gameStarted ? "" : this.boardText(this.gameState.board); // between games
                     tableText = [result ? this.handResultText(result) : "", board].filter(Boolean).join("\n\n") || "No rounds laid down yet.";
                 }
                 this.ui.tableLabel.text = tableText;
             }
 
-            const paused = this.pauseLeft(this.gameState) !== null;
             this.ui.nextHandBtn.SetStyles({ display: paused && userIsHost ? 'flex' : 'none' });
 
             // Slices and Hand updates
@@ -2531,7 +2546,7 @@ If you leave during a game or run out of time, an AI plays on with your hand. Pr
                 slice.roundText.text = roundObj ? roundObj.name : `Round ${playerAtPos.currentRound}`;
                 
                 const isLocalUser = playerAtPos.id === localUid;
-                const isCurrentPlayer = this.gameState.currentPlayerId === playerAtPos.id;
+                const isCurrentPlayer = !paused && this.gameState.currentPlayerId === playerAtPos.id;
 
                 if (isCurrentPlayer) slice.wedgeMat.color = new BS.Vector4(0.2, 0.6, 1.0, 1);
                 else if (isLocalUser) slice.wedgeMat.color = new BS.Vector4(0.4, 1.0, 0.4, 1);
@@ -2628,7 +2643,8 @@ If you leave during a game or run out of time, an AI plays on with your hand. Pr
         updateTimerDisplay() {
             if (this.culled) return;
             if (!this.gameState || !this.gameState.players || !scene.localUser) return;
-            if (this.pauseLeft(this.gameState) !== null) this.updateGameStatus();
+            const paused = this.pauseLeft(this.gameState) !== null;
+            if (paused) this.updateGameStatus();
             const players = this.gameState.players;
 
             for (let i = 0; i < MAX_PLAYERS; i++) {
@@ -2636,7 +2652,7 @@ If you leave during a game or run out of time, an AI plays on with your hand. Pr
                 if (!slice) continue;
                 const playerAtPos = Object.values(players).find(p => p.position === i);
 
-                if (playerAtPos && this.gameState.gameStarted && this.gameState.currentPlayerId === playerAtPos.id && this.gameState.turnStartTime) {
+                if (playerAtPos && this.gameState.gameStarted && !paused && this.gameState.currentPlayerId === playerAtPos.id && this.gameState.turnStartTime) {
                     const timeLeft = Math.max(0, Math.ceil((this.gameState.turnDuration - savedAge(this.gameState, 'turnStartTime', `turn:${this.gameState.turnNo || 0}`)) / 1000));
                     slice.timerText.text = `(${timeLeft}s)`;
                 } else if (playerAtPos && playerAtPos.isDisconnected && playerAtPos.disconnectTime) {
@@ -2652,9 +2668,13 @@ If you leave during a game or run out of time, an AI plays on with your hand. Pr
             if (!this.gameState || !scene.localUser) return;
             
             this.updateTimerDisplay();
-            
+            // The pause ends by time on every device, also before (or without) the host saving that.
+            const paused = this.pauseLeft(this.gameState) !== null;
+            if (this._wasPaused && !paused) { this.noticeTurn(); this.updateUI(); }
+            this._wasPaused = paused;
+
             if (this.isHost()) this.driveHostLogic();
-            else this._aiStep = this._allLeftSince = null; // a later turn as host starts the AI's delay afresh
+            else this._aiStep = null; // a later turn as host starts the AI's delay afresh
         }
 
         driveHostLogic() {
@@ -2708,9 +2728,9 @@ If you leave during a game or run out of time, an AI plays on with your hand. Pr
                 }
             }
 
-            // The pause after a hand is over: deal the next one.
-            if (this.pauseLeft(this.gameState) === 0) {
-                this.dealNextHand(this.gameState);
+            // The pause after a hand is over: the next one starts.
+            if (this.gameState.gameStarted && this.gameState.pauseStart && this.pauseLeft(this.gameState) === null) {
+                this.endPause(this.gameState);
                 stateChanged = true;
             }
 
@@ -2730,17 +2750,16 @@ If you leave during a game or run out of time, an AI plays on with your hand. Pr
             const g = this.gameState;
             const seated = Object.keys(g.players || {});
             const onlyAI = g.gameStarted && !g.winner && seated.length > 0 && seated.every(isAIId);
-            // Everyone who was playing has left: they get a while to come back, then the game stops.
-            if (!onlyAI || !seated.some(id => g.players[id].standInFor)) this._allLeftSince = null;
-            else if (!this._allLeftSince) this._allLeftSince = now;
-            const allLeft = !!this._allLeftSince && now - this._allLeftSince >= ALL_LEFT_MS;
+            // Everyone who was playing has left: they get a while to come back, then the game stops. (Not set in a
+            // game that only ever had AI players.)
+            const allLeft = !!g.allLeftSince && savedAge(g, 'allLeftSince', `left:${g.gameNo || 0}`) >= ALL_LEFT_MS;
             if (onlyAI && (allLeft || (g.queue || []).some(q => scene.users[q.id]))) {
                 g.gameStarted = false;
                 g.pauseStart = null;
                 g.currentPlayerId = null;
                 g.turnStartTime = null;
                 g.stopReason = allLeft ? "Game stopped: everyone who was playing left" : "Game stopped: only AI players were left";
-                this._allLeftSince = null;
+                g.allLeftSince = null;
                 this.dropStandIns(g);
                 this.seatQueue(g);
                 stateChanged = true;
@@ -2776,7 +2795,7 @@ If you leave during a game or run out of time, an AI plays on with your hand. Pr
 
         // Host: plays one step of an AI player's turn, a moment after the last. True if the state changed.
         driveAI(state) {
-            if (!state.gameStarted || state.winner) { this._aiStep = null; return false; }
+            if (!state.gameStarted || state.winner || this.pauseLeft(state) !== null) { this._aiStep = null; return false; }
             const aiId = state.currentPlayerId;
             const me = state.players[aiId];
             if (!isAIId(aiId) || !me) { this._aiStep = null; return false; }
