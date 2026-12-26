@@ -7,6 +7,9 @@
     const TURN_DURATION = 180 * 1000;
     const DISCONNECT_TIMEOUT_MS = 45000;
 
+    // After each hand the result shows for this long before the next is dealt (the host can skip it).
+    const HAND_PAUSE_MS = 20000;
+
     // --- Host ---
     // One person, the host, runs the timers, kicks and automatic steps. When the host leaves the
     // space (or none is set), the next host is the connected player in the game with the lowest uid,
@@ -797,6 +800,8 @@
                 this.handleHintClick();
             });
             const turnIndicatorBtn = await createBtn(hPanel, actionsRow, "WAITING...", "#444444", () => {});
+            const nextHandBtn = await createBtn(hPanel, actionsRow, "NEXT HAND NOW", "#4CAF50", () =>
+                this.sendAction("next-hand", { hand: this.gameState && this.gameState.handNo }));
             const sortText = () => `SORT: ${this.handOrder.toUpperCase()}`;
             const sortBtn = await createBtn(hPanel, actionsRow, sortText(), "#607D8B", () => {
                 this.handOrder = HAND_ORDERS[(HAND_ORDERS.indexOf(this.handOrder) + 1) % HAND_ORDERS.length];
@@ -864,7 +869,7 @@
 
             return {
                 handObj, hRoot, actionsRow, selectionLabel, cardsGrid, cardUIs,
-                drawDeckBtn, drawDiscardBtn, layDownBtn, hitBtn, discardBtn, hintBtn, turnIndicatorBtn,
+                drawDeckBtn, drawDiscardBtn, layDownBtn, hitBtn, discardBtn, hintBtn, turnIndicatorBtn, nextHandBtn,
                 hPanel, hitModal, hitOptionsGrid, skipModal, skipOptionsGrid
             };
         }
@@ -933,6 +938,7 @@
 
             this.ui.joinBtn = await createBtn(buttonsRow, "JOIN GAME", "#2196F3", () => { if (!this._tableFull) this.sendAction("join-game"); });
             this.ui.dealBtn = await createBtn(buttonsRow, "START GAME", "#4CAF50", () => this.sendAction("start-game"));
+            this.ui.nextHandBtn = await createBtn(buttonsRow, "NEXT HAND NOW", "#4CAF50", () => this.sendAction("next-hand", { hand: this.gameState && this.gameState.handNo }));
             this.ui.leaveBtn = await createBtn(buttonsRow, "LEAVE GAME", "#F44336", () => this.sendAction("leave-game"));
             this.ui.addAIBtn = await createBtn(buttonsRow, "+ AI", "#6a1b9a", () => this.sendAction("add-ai", { at: Date.now(), id: AI_PREFIX + Math.random().toString(36).slice(2, 8) }));
             this.ui.removeAIBtn = await createBtn(buttonsRow, "- AI", "#4a148c", () => {
@@ -1298,6 +1304,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             // display or the host looks at it), so a player who becomes host keeps the ages seen so far.
             const g = this.gameState;
             if (g && g.turnStartTime) ageOf(g.turnStartTime, `turn:${g.turnNo || 0}`);
+            if (g && g.pauseStart) ageOf(g.pauseStart, `pause:${g.handNo || 0}`);
             for (const p of Object.values((g && g.players) || {})) if (p.disconnectTime) ageOf(p.disconnectTime, `gone:${p.id}`);
         }
 
@@ -1539,6 +1546,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                         if (state.gameStarted) {
                             if (playerIds.length < 2) {
                                 state.gameStarted = false;
+                                state.pauseStart = null;
                                 this.setWinner(state, playerIds.length === 1 ? playerIds[0] : null);
                                 if (state.winner) this.triggerSound(state, "win");
                             }
@@ -1553,6 +1561,12 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                         state.gameNo = (state.gameNo || 0) + 1;
                         this.triggerSound(state, "start");
                     } else return null; // refused (not the host, a game on, too few players): nothing written
+                    break;
+                case "next-hand":
+                    // The host skips the rest of the pause. hand: the one it was pressed after, so a retry can't skip a later pause.
+                    if (this.isHost() && state.gameStarted && state.pauseStart && data.hand === state.handNo) {
+                        this.dealNextHand(state);
+                    } else return null;
                     break;
                 case "draw-deck":
                     if (player && state.currentPlayerId === userId && state.turnState === TURN_STATE.AWAITING_DRAW) {
@@ -1660,6 +1674,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                         if (state.gameStarted) {
                             if (playerIds.length < 2) {
                                 state.gameStarted = false;
+                                state.pauseStart = null;
                                 this.setWinner(state, playerIds.length === 1 ? playerIds[0] : null);
                                 if (state.winner) this.triggerSound(state, "win");
                             }
@@ -1704,13 +1719,16 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
 
         checkHandEmpty(state, player) {
             if (player.hand.length === 0) {
-                this.handleEndOfHand(state);
+                this.handleEndOfHand(state, player);
                 return true;
             }
             return false;
         }
 
-        handleEndOfHand(state) {
+        // out: the player who went out
+        handleEndOfHand(state, out) {
+            // What the pause (or the end of the game) shows. Kept apart from the players, whose seats can change meanwhile.
+            const result = { out: out.name, rows: [] };
             // Score remaining cards
             for (const id in state.players) {
                 const p = state.players[id];
@@ -1732,6 +1750,17 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 } else {
                     if (p.completedRoundThisHand) p.currentRound++;
                 }
+                result.rows.push({ id, name: p.name, points: roundScore, total: p.score, round: p.currentRound, done: !!p.completedRoundThisHand });
+            }
+            state.handResult = result;
+            // The hand is over: its cards are done with (the next deal makes a new deck).
+            state.deck = [];
+            state.discardPile = [];
+            for (const p of Object.values(state.players)) {
+                p.hand = [];
+                p.laidDownCards = [];
+                p.completedRoundThisHand = false;
+                p.skipped = false;
             }
 
             // Check for game winner
@@ -1751,14 +1780,38 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 state.gameStarted = false;
                 this.triggerSound(state, "win");
             } else {
-                // Next hand: the start moves on one seat round the table, whoever ended this one.
-                const seated = Object.values(state.players).sort((a, b) => a.position - b.position);
-                const last = state.handStarter === undefined ? -1 : state.handStarter;
-                const starter = seated.find(p => p.position > last) || seated[0];
-                state.currentPlayerId = starter.id;
-                state.handStarter = starter.position;
-                this.initializeNewHand(state);
+                // Nobody's turn until the host deals the next hand (see driveHostLogic and "next-hand").
+                state.currentPlayerId = null;
+                state.turnStartTime = null;
+                setNetTime(state, 'pauseStart');
+                this.triggerSound(state, "pass");
             }
+        }
+
+        dealNextHand(state) {
+            // The start moves on one seat round the table, whoever ended the last hand.
+            const seated = Object.values(state.players).sort((a, b) => a.position - b.position);
+            const last = state.handStarter === undefined ? -1 : state.handStarter;
+            const starter = seated.find(p => p.position > last) || seated[0];
+            state.currentPlayerId = starter.id;
+            state.handStarter = starter.position;
+            this.initializeNewHand(state);
+            this.triggerSound(state, "draw_card");
+        }
+
+        // The pause between two hands: ms left, or null when there's none.
+        pauseLeft(state) {
+            if (!state || !state.gameStarted || !state.pauseStart) return null;
+            return Math.max(0, HAND_PAUSE_MS - savedAge(state, 'pauseStart', `pause:${state.handNo || 0}`));
+        }
+
+        // The last hand's result, for the central panel.
+        handResultText(result) {
+            const roundName = r => r > 10 ? "all rounds done" : `next: ${(ROUNDS.find(x => x.id === r) || { name: `Round ${r}` }).name}`;
+            const rows = [...result.rows].sort((a, b) => b.round - a.round || a.total - b.total);
+            return `<color=#ffcc00>${result.out.toUpperCase()} WENT OUT</color>\n\n` + rows.map(r =>
+                `<color=#FFFFFF>[${r.name.toUpperCase()}]</color> +${r.points} points (total ${r.total})\n     ` +
+                `<color=${r.done ? '#4CAF50' : '#ff8a80'}>${r.done ? "Round completed" : "Round not completed"}</color>, ${roundName(r.round)}`).join("\n");
         }
 
         initializeNewGame(state) {
@@ -1785,6 +1838,8 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             this.shuffleDeck(state.deck);
             state.discardPile = [];
             state.turnState = TURN_STATE.AWAITING_DRAW;
+            state.pauseStart = null;
+            state.handResult = null;
 
             const playerIds = Object.keys(state.players);
             playerIds.forEach(id => {
@@ -2276,8 +2331,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                     this.ui.dealBtn.SetStyles({ display: userIsHost ? 'flex' : 'none' });
                 }
             } else {
-                if (queue.length) this.ui.statusLabel.text = `Joining next game: ${queue.map(q => q.name).join(", ")}`;
-                this.ui.statusLabel.SetStyles({ display: queue.length ? 'flex' : 'none' });
+                this.updateGameStatus();
                 this.ui.dealBtn.SetStyles({ display: 'none' });
                 this.ui.variationBtn.SetStyles({ display: 'none' });
             }
@@ -2325,10 +2379,14 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                     }
                 }
                 if (!hasLaidDown) {
-                    tableText = "No rounds laid down yet.";
+                    const result = this.gameState.handResult; // between hands, and after the last one
+                    tableText = result ? this.handResultText(result) : "No rounds laid down yet.";
                 }
                 this.ui.tableLabel.text = tableText;
             }
+
+            const paused = this.pauseLeft(this.gameState) !== null;
+            this.ui.nextHandBtn.SetStyles({ display: paused && userIsHost ? 'flex' : 'none' });
 
             // Slices and Hand updates
             for (let i = 0; i < MAX_PLAYERS; i++) {
@@ -2362,11 +2420,12 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 if (isLocalUser) {
                     this.showHandPanel(slice, i, true);
                     if (!slice.handReady) { // still being built: updateUI runs again when it's there
-                        slice.statusText.text = this.gameState.gameStarted && !this.gameState.winner ? (isMyTurn ? "YOUR TURN" : "WAITING") : "";
+                        slice.statusText.text = this.gameState.gameStarted && !this.gameState.winner && !paused ? (isMyTurn ? "YOUR TURN" : "WAITING") : "";
                         continue;
                     }
                     slice.hRoot.SetStyles({ display: 'flex', borderColor: myTurnNow ? '#4CAF50' : 'rgba(102, 102, 102, 1)' });
-                    if (this.gameState.gameStarted && !this.gameState.winner) {
+                    slice.nextHandBtn.SetStyles({ display: paused && userIsHost ? 'flex' : 'none' });
+                    if (this.gameState.gameStarted && !this.gameState.winner && !paused) {
                         slice.statusText.text = isMyTurn ? "YOUR TURN" : "WAITING";
                         const notice = this.notice && Date.now() < this.notice.until ? this.notice.text : null;
                         // Once their round is down: which of their cards fit a group on the table.
@@ -2417,12 +2476,16 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                         slice.hitBtn.SetStyles({ display: 'none' });
                         slice.discardBtn.SetStyles({ display: 'none' });
                         slice.turnIndicatorBtn.SetStyles({ display: 'none' });
-                        slice.selectionLabel.text = "";
+                        const result = this.gameState.handResult;
+                        const mine = paused && result && result.rows.find(r => r.id === localUid);
+                        slice.selectionLabel.text = mine ? `${result.out} went out. You took ${mine.points} points.\nNext: ${(ROUNDS.find(r => r.id === mine.round) || {}).name || `Round ${mine.round}`}` : "";
+                        slice.selectionLabel.SetStyles({ color: 'white' });
                         slice.cardUIs.forEach(cardUI => cardUI.container.SetStyles({ display: 'none' }));
                     }
                 } else {
                     this.showHandPanel(slice, i, false); // other players' hands aren't shown here
                     let status = isCurrentPlayer ? "PLAYING" : "WAITING";
+                    if (paused) status = "";
                     if (playerAtPos.isDisconnected) status = "DISCONNECTED";
                     if (playerAtPos.skipped) status = "SKIPPED";
                     slice.statusText.text = status;
@@ -2430,9 +2493,21 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             }
         }
 
+        // The line under the central panel's title during a game: the pause's countdown and the queue.
+        updateGameStatus() {
+            const lines = [];
+            const left = this.pauseLeft(this.gameState);
+            if (left !== null) lines.push(`Next hand in ${Math.ceil(left / 1000)}s`);
+            const queue = this.gameState.queue || [];
+            if (queue.length) lines.push(`Joining next game: ${queue.map(q => q.name).join(", ")}`);
+            this.ui.statusLabel.text = lines.join("\n");
+            this.ui.statusLabel.SetStyles({ display: lines.length ? 'flex' : 'none' });
+        }
+
         updateTimerDisplay() {
             if (this.culled) return;
             if (!this.gameState || !this.gameState.players || !scene.localUser) return;
+            if (this.pauseLeft(this.gameState) !== null) this.updateGameStatus();
             const players = this.gameState.players;
 
             for (let i = 0; i < MAX_PLAYERS; i++) {
@@ -2512,6 +2587,12 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 }
             }
 
+            // The pause after a hand is over: deal the next one.
+            if (this.pauseLeft(this.gameState) === 0) {
+                this.dealNextHand(this.gameState);
+                stateChanged = true;
+            }
+
             // Queue places of people who left while nobody was hosting (onSpaceUserLeft only runs on the
             // host): free them now, once the user list has had time to fill in after loading.
             const queue = this.gameState.queue || [];
@@ -2529,6 +2610,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             const seated = Object.keys(g.players || {});
             if (g.gameStarted && !g.winner && seated.length && seated.every(isAIId) && (g.queue || []).some(q => scene.users[q.id])) {
                 g.gameStarted = false;
+                g.pauseStart = null;
                 g.currentPlayerId = null;
                 g.turnStartTime = null;
                 g.stopReason = "Game stopped: only AI players were left";
