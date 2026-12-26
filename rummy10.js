@@ -1089,6 +1089,7 @@ Be the first to complete all 10 Rounds! If multiple players complete Round 10 in
 <b>2. LAY DOWN:</b> If you have the exact cards for your current Round, lay them down on the table.
 <b>3. HIT:</b> If you have already laid down your Round, you may "hit" by playing extra valid cards onto any player's laid down Round.
 <b>4. DISCARD:</b> You must discard exactly 1 card to end your turn.
+You get a notification and a sound when it's your turn (<b>TURN SOUND</b> turns the sound off). <b>SORT</b> orders your hand by number or color.
 
 <color=#ffcc00><b>DEFINITIONS</b></color>
 • <b>Sets:</b> Two or more cards with the same number. 
@@ -1117,8 +1118,9 @@ They do not need to be in numerical order.</i>
 <color=#ffcc00><b>HITTING & GOING OUT</b></color>
 After laying down your Round, try to "go out" (empty your hand) as fast as possible by <b>Hitting</b>! 
 Hitting is adding valid cards to any laid down Round (e.g. adding a '4' to a set of 4s). 
+The table shows what each group takes, and your cards that fit one say <b>+ HIT</b>. 
 
-The first person to go out ends the round. 
+The first person to go out ends the round. The result shows for 20 seconds, or until the host presses <b>NEXT HAND NOW</b>. 
 The next hand starts one seat further round the table. 
 Everyone who successfully laid down a Round advances to the next Round! If you failed to lay down, you must try that Round again.
 
@@ -1131,7 +1133,10 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
   • <b>Cards 1-9:</b> 5 points
   • <b>Cards 10-12:</b> 10 points
   • <b>Skip Cards:</b> 15 points
-  • <b>Wild Cards:</b> 25 points`;
+  • <b>Wild Cards:</b> 25 points
+
+<color=#ffcc00><b>LEAVING</b></color>
+If you leave during a game or run out of time, an AI plays on with your hand. Press <b>TAKE BACK YOUR SEAT</b> to carry on. The host can remove it with <b>KICK AI</b>.`;
             rulesText.SetStyles({ 
                 color: 'white', fontSize: '28px', whiteSpace: 'normal', 
                 backgroundColor: 'rgba(0,0,0,0)', width: '99%',
