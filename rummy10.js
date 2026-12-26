@@ -215,8 +215,14 @@
     //   easy: draws from the deck, lays down its round when it has it, discards at random
     //   hard: takes the discard when it helps, keeps wilds and the cards that fit its round,
     //         hits on laid-down groups, and aims its skips at whoever is closest to going out
+    // When a person leaves during a game (or is gone, or runs out of time), an AI plays on with their hand
+    // (standInFor: their uid). JOIN gives them the seat back; the host can kick the AI out of the game
+    // instead. These AIs go when the game ends.
     const AI_PREFIX = 'ai-';
     const isAIId = uid => typeof uid === 'string' && uid.startsWith(AI_PREFIX);
+
+    // With only AI players left after everyone has left, a game is stopped after this long.
+    const ALL_LEFT_MS = 2 * 60 * 1000;
 
     const TURN_STATE = {
         AWAITING_DRAW: 'AWAITING_DRAW',
@@ -589,6 +595,10 @@
         noticeTurn() {
             const g = this.gameState;
             const uid = scene.localUser && scene.localUser.uid;
+            // Out of time: an AI has just taken over the local player's hand.
+            const standIn = g && uid ? this.standInOf(g, uid) : null;
+            if (standIn && standIn.why === "time" && !this._toldStandIn) this.toast("Rummy 10: you ran out of time, so an AI is playing your hand. You can take your seat back at the table.");
+            this._toldStandIn = !!standIn;
             if (!g || !uid || !g.gameStarted || g.winner || g.currentPlayerId !== uid) return;
             const turn = `${g.gameNo || 0}|${g.turnNo || 0}`;
             if (this._noticedTurn === turn) return;
@@ -946,6 +956,10 @@
                 const ais = Object.keys((this.gameState && this.gameState.players) || {}).filter(isAIId);
                 if (ais.length) this.sendAction("remove-ai", { target: ais[ais.length - 1] });
             });
+            this.ui.kickAIBtn = await createBtn(buttonsRow, "KICK AI", "#4a148c", () => {
+                this._kickOpen = true;
+                this.updateUI();
+            });
             this.ui.aiLevelBtn = await createBtn(buttonsRow, "AI: HARD", "#7b1fa2", () =>
                 this.sendAction("set-ai-level", { level: this.gameState && this.gameState.aiLevel === 'easy' ? 'hard' : 'easy', rev: ((this.gameState && this.gameState.aiLevelRev) || 0) + 1 }));
             this.ui.muteBtn = await createBtn(buttonsRow, this.isMuted ? "🔇" : "🔊", "#607D8B", () => {
@@ -989,7 +1003,51 @@
             winnerLabel.SetStyles({ display: 'none', backgroundColor: 'rgba(0, 0, 0, 0)', color: '#ffcc00', fontSize: '40px', fontWeight: 'bold', paddingTop: '10px', paddingBottom: '10px', paddingLeft: '30px', paddingRight: '30px', borderRadius: '50px' });
             this.ui.winnerLabel = winnerLabel;
 
+            await this.buildKickList(panel, rootEl, createBtn);
             await this.buildHowToPlayUI(panel, rootEl, createBtn);
+        }
+
+        // The host's list of the AI players in the game, to kick one out.
+        async buildKickList(panel, rootEl, createBtn) {
+            const overlay = panel.CreateVisualElement(rootEl); await overlay.Async();
+            overlay.SetStyles({
+                display: 'none', position: 'absolute', top: '0', left: '0', width: '100%', height: '100%',
+                backgroundColor: 'rgba(10, 10, 10, 0.98)', flexDirection: 'column', alignItems: 'center', paddingTop: '40px'
+            });
+            const title = panel.CreateLabel(undefined, overlay); await title.Async();
+            title.text = "KICK WHICH AI OUT OF THE GAME?\nIts cards go under the discard pile.";
+            title.SetStyles({ backgroundColor: 'rgba(0, 0, 0, 0)', color: 'white', fontSize: '30px', marginBottom: '20px', fontWeight: 'bold', textAlign: 'center' });
+            const row = panel.CreateVisualElement(overlay); await row.Async();
+            row.SetStyles({ display: 'flex', width: '100%', flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', backgroundColor: 'rgba(0, 0, 0, 0)', marginBottom: '20px' });
+            const buttons = [];
+            for (let i = 0; i < MAX_PLAYERS; i++) {
+                const entry = { button: null, id: null };
+                entry.button = await createBtn(row, "", "#F44336", () => {
+                    if (!this._kickOpen || !entry.id) return;
+                    this._kickOpen = false;
+                    this.sendAction("remove-ai", { target: entry.id });
+                    this.updateUI();
+                });
+                buttons.push(entry);
+            }
+            await createBtn(overlay, "CANCEL", "#607D8B", () => {
+                this._kickOpen = false;
+                this.updateUI();
+            });
+            this.ui.kickList = { overlay, buttons };
+        }
+
+        updateKickList(ais) {
+            const list = this.ui.kickList;
+            if (!ais.length) this._kickOpen = false;
+            if (!list) return;
+            list.overlay.SetStyles({ display: this._kickOpen ? 'flex' : 'none' });
+            if (!this._kickOpen) return;
+            list.buttons.forEach((entry, i) => {
+                entry.id = ais[i] ? ais[i].id : null;
+                if (ais[i]) entry.button.text = ais[i].name.toUpperCase();
+                entry.button.SetStyles({ display: ais[i] ? 'flex' : 'none' });
+            });
         }
 
         async buildHowToPlayUI(panel, rootEl, createBtn) {
@@ -1457,18 +1515,26 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                     // after the first write landed).
                     const target = data && data.target;
                     if (this.isHost() && target && isAIId(target) && state.players[target]) {
-                        state = this.applyGameLogic(state, "timeout-player", target, "Host", { timedOutPlayerId: target, playSound: true }) || state;
+                        state = this.applyGameLogic(state, "timeout-player", target, "Host", { timedOutPlayerId: target, playSound: true, remove: true }) || state;
                     } else return null; // refused, or that AI has already gone: nothing written
                     break;
                 }
                 case "join-game": {
                     let joined = false; // nothing changes (no place, or already in): the request is refused, nothing written
-                    const aiSeat = Object.keys(state.players).find(isAIId);
+                    // An AI is playing their hand: they take it back, as it is now.
+                    const standIn = !player && state.gameStarted && this.standInOf(state, userId);
+                    if (standIn) {
+                        this.replacePlayer(state, standIn.id, { id: userId, name: userName });
+                        state.queue = (state.queue || []).filter(q => q.id !== userId);
+                        this.triggerSound(state, "join");
+                        break;
+                    }
+                    // (an AI playing for someone who left goes last: they may come back)
+                    const aiSeats = Object.keys(state.players).filter(isAIId);
+                    const aiSeat = aiSeats.find(id => !state.players[id].standInFor) || aiSeats[0];
                     const others = (state.queue || []).filter(q => q.id !== userId).length;
                     if (!player && aiSeat && Object.keys(state.players).length + (state.gameStarted ? others : 0) >= MAX_PLAYERS) {
                         // Table full (counting those queued for the next game): take over an AI's seat, with its hand, round and laid-down cards.
-                        const ai = state.players[aiSeat];
-                        delete state.players[aiSeat];
                         // Whoever has been waiting in the queue longest gets the seat, and this player queues.
                         let taker = { id: userId, name: userName };
                         const waiting = (state.queue || []).find(q => scene.users[q.id]);
@@ -1477,17 +1543,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                             if (waiting.id !== userId) state.queue = [...state.queue.filter(q => q.id !== userId), taker];
                             taker = waiting;
                         }
-                        state.players[taker.id] = { ...ai, id: taker.id, name: taker.name };
-                        delete state.players[taker.id].ai;
-                        if (state.winner === aiSeat) state.winner = taker.id;
-                        if (state.currentPlayerId === aiSeat) {
-                            state.currentPlayerId = taker.id;
-                            // Their turn starts now: the time the AI used isn't held against them.
-                            if (state.gameStarted && !state.winner) {
-                                setNetTime(state, 'turnStartTime');
-                                state.turnNo = (state.turnNo || 0) + 1;
-                            }
-                        }
+                        this.replacePlayer(state, aiSeat, taker);
                         this.triggerSound(state, "join");
                         break;
                     }
@@ -1526,10 +1582,10 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 case "leave-game":
                     if (!player && !(state.queue || []).some(q => q.id === userId)) return null; // not at the table or queued
                     if (state.queue) state.queue = state.queue.filter(q => q.id !== userId);
-                    if (player) {
-                        if (state.gameStarted && state.currentPlayerId === userId) {
-                            this.nextTurn(state, userId);
-                        }
+                    if (player && state.gameStarted && !state.winner) {
+                        this.addStandIn(state, userId, "left");
+                        this.triggerSound(state, "leave");
+                    } else if (player) {
                         // Their cards go under the discard pile, so they stay in the game.
                         // With no discard showing, they go to the bottom of the deck instead: one of them would
                         // otherwise become the card on show.
@@ -1541,16 +1597,6 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                         delete state.players[userId];
                         
                         if (data.playSound !== false) this.triggerSound(state, "leave");
-                        
-                        const playerIds = Object.keys(state.players);
-                        if (state.gameStarted) {
-                            if (playerIds.length < 2) {
-                                state.gameStarted = false;
-                                state.pauseStart = null;
-                                this.setWinner(state, playerIds.length === 1 ? playerIds[0] : null);
-                                if (state.winner) this.triggerSound(state, "win");
-                            }
-                        }
                     }
                     break;
                 case "start-game":
@@ -1645,7 +1691,11 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                     } else return null;
                     break;
                 case "timeout-player":
-                    if (state.players[data.timedOutPlayerId]) {
+                    // A person is replaced by an AI during a game; an AI (or, between games, anyone) is removed.
+                    if (state.players[data.timedOutPlayerId] && !data.remove && !isAIId(data.timedOutPlayerId) && state.gameStarted && !state.winner) {
+                        this.addStandIn(state, data.timedOutPlayerId, data.why || "time");
+                        if (data.playSound) this.triggerSound(state, "leave");
+                    } else if (state.players[data.timedOutPlayerId]) {
                         this.log(`Player ${data.timedOutPlayerId} removed due to timeout/disconnect.`);
                         
                         const timedOutPlayer = state.players[data.timedOutPlayerId];
@@ -1676,6 +1726,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                                 state.gameStarted = false;
                                 state.pauseStart = null;
                                 this.setWinner(state, playerIds.length === 1 ? playerIds[0] : null);
+                                state.stopReason = `Game over: ${timedOutPlayer.name} was removed, so there weren't enough players to go on`;
                                 if (state.winner) this.triggerSound(state, "win");
                             }
                         }
@@ -1683,9 +1734,43 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                     break;
             }
 
-            if (!state.gameStarted && state.queue && state.queue.length) this.seatQueue(state); // game over: the queue sits down
+            if (!state.gameStarted) {
+                this.dropStandIns(state);
+                if (state.queue && state.queue.length) this.seatQueue(state); // game over: the queue sits down
+            }
             state.lastAction = { action, userId, timestamp: netNow() };
             return state;
+        }
+
+        // The AI playing for a person who left the game, or null.
+        standInOf(state, uid) {
+            return Object.values(state.players || {}).find(p => p.standInFor === uid) || null;
+        }
+
+        // Gives a player's seat to someone else (a person or an AI), with its hand, score, round and laid-down cards.
+        replacePlayer(state, fromId, to) {
+            const { ai, standInFor, why, ...seat } = state.players[fromId];
+            delete state.players[fromId];
+            state.players[to.id] = { ...seat, isDisconnected: false, disconnectTime: null, ...to };
+            if (state.winner === fromId) state.winner = to.id;
+            if (state.currentPlayerId === fromId) {
+                state.currentPlayerId = to.id;
+                // Their turn starts now: the time already used isn't held against them.
+                if (state.gameStarted && !state.winner) {
+                    setNetTime(state, 'turnStartTime');
+                    state.turnNo = (state.turnNo || 0) + 1;
+                }
+            }
+        }
+
+        // why: "left" (LEAVE GAME), "gone" (left the space) or "time" (ran out of time)
+        addStandIn(state, uid, why) {
+            this.replacePlayer(state, uid, { id: `${AI_PREFIX}for-${uid}`, name: `${state.players[uid].name} (AI)`, ai: true, standInFor: uid, why });
+        }
+
+        // The game is over: the AIs that were playing for people who left leave the table.
+        dropStandIns(state) {
+            for (const p of Object.values(state.players)) if (p.standInFor) delete state.players[p.id];
         }
 
         // Whether DRAW (DECK) would give a card (the discards under the top one are shuffled in when it runs out).
@@ -2267,7 +2352,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             }
         }
 
-        onTableDeleted() { this.targetList = null; }
+        onTableDeleted() { this.targetList = null; this._kickOpen = false; }
 
         updateUI() {
             if (this.culled) return;
@@ -2294,14 +2379,15 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
 
             const queue = this.gameState.queue || [];
             const isQueued = queue.some(q => q.id === localUid);
-            this.ui.joinBtn.SetStyles({ display: isPlaying || isQueued ? 'none' : 'flex' });
+            this.ui.joinBtn.SetStyles({ display: isPlaying || isQueued ? 'none' : 'flex' }); // (nobody queues while an AI has their seat)
             // No place: the table is full with no AI seat to take, or (during a game) the table and the
             // queue for the next game together are full.
             const nPlayers = Object.keys(players).length;
             const hasAISeat = Object.keys(players).some(isAIId);
             const allTaken = nPlayers + (this.gameState.gameStarted ? queue.length : 0) >= MAX_PLAYERS;
             const noPlace = allTaken && !hasAISeat;
-            const joinText = noPlace ? "TABLE FULL"
+            const myStandIn = this.gameState.gameStarted && !isPlaying ? this.standInOf(this.gameState, localUid) : null;
+            const joinText = myStandIn ? "TAKE BACK YOUR SEAT" : noPlace ? "TABLE FULL"
                 : (this.gameState.gameStarted && !allTaken ? "JOIN NEXT GAME" : "JOIN GAME");
             if (this.ui.joinBtn.text !== joinText) this.ui.joinBtn.text = joinText;
             this._tableFull = noPlace; // TABLE FULL can't be pressed
@@ -2314,7 +2400,10 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             const numAI = Object.keys(players).filter(isAIId).length;
             const between = !this.gameState.gameStarted || !!this.gameState.winner;
             this.ui.addAIBtn.SetStyles({ display: userIsHost && between && numPlayers < MAX_PLAYERS ? 'flex' : 'none' });
-            this.ui.removeAIBtn.SetStyles({ display: userIsHost && numAI > 0 ? 'flex' : 'none' });
+            // Between games "- AI" removes the last one added; during a game KICK AI asks which.
+            this.ui.removeAIBtn.SetStyles({ display: userIsHost && numAI > 0 && between ? 'flex' : 'none' });
+            this.ui.kickAIBtn.SetStyles({ display: userIsHost && numAI > 0 && !between ? 'flex' : 'none' });
+            this.updateKickList(userIsHost && !between ? Object.values(players).filter(p => isAIId(p.id)) : []);
             this.ui.aiLevelBtn.text = this.gameState.aiLevel === 'easy' ? "AI: EASY" : "AI: HARD";
             this.ui.aiLevelBtn.SetStyles({ display: userIsHost && numAI > 0 ? 'flex' : 'none' });
             if (!this.gameState.gameStarted) {
@@ -2498,6 +2587,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             const lines = [];
             const left = this.pauseLeft(this.gameState);
             if (left !== null) lines.push(`Next hand in ${Math.ceil(left / 1000)}s`);
+            if (scene.localUser && this.standInOf(this.gameState, scene.localUser.uid)) lines.push("An AI is playing your hand. Press TAKE BACK YOUR SEAT to carry on.");
             const queue = this.gameState.queue || [];
             if (queue.length) lines.push(`Joining next game: ${queue.map(q => q.name).join(", ")}`);
             this.ui.statusLabel.text = lines.join("\n");
@@ -2533,7 +2623,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             this.updateTimerDisplay();
             
             if (this.isHost()) this.driveHostLogic();
-            else this._aiStep = null; // a later turn as host starts the AI's delay afresh
+            else this._aiStep = this._allLeftSince = null; // a later turn as host starts the AI's delay afresh
         }
 
         driveHostLogic() {
@@ -2571,7 +2661,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                     stateChanged = true;
                 } else if (player.isDisconnected && player.disconnectTime && (savedAge(player, 'disconnectTime', `gone:${userId}`) >= DISCONNECT_TIMEOUT_MS)) {
                     this.log(`Player ${userId} grace period expired. Removing.`);
-                    this.applyGameLogic(this.gameState, "timeout-player", userId, player.name, { timedOutPlayerId: userId, playSound: true });
+                    this.applyGameLogic(this.gameState, "timeout-player", userId, player.name, { timedOutPlayerId: userId, playSound: true, why: "gone" });
                     stateChanged = true;
                 }
             }
@@ -2608,12 +2698,19 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             // Only AI players are left in the game and someone here is waiting to play: stop it and sit them down.
             const g = this.gameState;
             const seated = Object.keys(g.players || {});
-            if (g.gameStarted && !g.winner && seated.length && seated.every(isAIId) && (g.queue || []).some(q => scene.users[q.id])) {
+            const onlyAI = g.gameStarted && !g.winner && seated.length > 0 && seated.every(isAIId);
+            // Everyone who was playing has left: they get a while to come back, then the game stops.
+            if (!onlyAI || !seated.some(id => g.players[id].standInFor)) this._allLeftSince = null;
+            else if (!this._allLeftSince) this._allLeftSince = now;
+            const allLeft = !!this._allLeftSince && now - this._allLeftSince >= ALL_LEFT_MS;
+            if (onlyAI && (allLeft || (g.queue || []).some(q => scene.users[q.id]))) {
                 g.gameStarted = false;
                 g.pauseStart = null;
                 g.currentPlayerId = null;
                 g.turnStartTime = null;
-                g.stopReason = "Game stopped: only AI players were left";
+                g.stopReason = allLeft ? "Game stopped: everyone who was playing left" : "Game stopped: only AI players were left";
+                this._allLeftSince = null;
+                this.dropStandIns(g);
                 this.seatQueue(g);
                 stateChanged = true;
             }
