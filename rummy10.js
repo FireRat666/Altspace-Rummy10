@@ -838,7 +838,7 @@
                 display: 'none', position: 'absolute', top: '0', left: '0', width: '100%', height: '100%', // over the whole hand, so nothing behind it can be clicked
                 backgroundColor: 'rgba(0, 0, 0, 0.9)', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', paddingTop: '20px', paddingRight: '20px', paddingBottom: '20px', paddingLeft: '20px', borderRadius: '25px'
             });
-            const hitMsg = hPanel.CreateLabel("Select Round to Hit", hitModal); await hitMsg.Async();
+            const hitMsg = hPanel.CreateLabel("Add this card to which group?", hitModal); await hitMsg.Async();
             hitMsg.SetStyles({ backgroundColor: 'rgba(0, 0, 0, 0)', color: 'white', fontSize: '36px', marginBottom: '20px', fontWeight: 'bold' });
             
             const hitScroll = hPanel.CreateScrollView(hitModal); await hitScroll.Async();
@@ -1932,6 +1932,30 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
              return false;
         }
 
+        // What a laid-down group is and which cards it takes, worked out with validateHit so the text always
+        // matches what a HIT allows: { name: "SET OF 7", takes: "7 or WILD" }
+        describeGroup(player, index) {
+            const group = player.laidDownCards[index];
+            const req = ROUNDS.find(r => r.id === player.currentRound)?.reqs?.[index];
+            if (!req) return { name: `GROUP ${index + 1}`, takes: "" };
+            const fits = card => this.validateHit(card, player.laidDownCards, index, player.currentRound);
+            const natural = group.find(c => c.type === 'number');
+            const takes = [];
+            let name = req.type.toUpperCase();
+            if (req.type === 'color') {
+                name = natural ? `${natural.color.toUpperCase()} CARDS` : "ONE COLOR";
+                takes.push(natural ? `any ${natural.color.toUpperCase()}` : "any color");
+            } else if (!natural) {
+                takes.push("any number");
+            } else {
+                if (req.type === 'set') name = `SET OF ${natural.value}`;
+                for (let v = 1; v <= 12; v++) if (fits({ type: 'number', color: natural.color, value: String(v) })) takes.push(String(v));
+            }
+            if (fits({ type: 'wild' })) takes.push("WILD");
+            const last = takes.pop();
+            return { name, takes: !last ? "" : takes.length ? `${takes.join(", ")} or ${last}` : last };
+        }
+
         handleHintClick() {
             const localPlayer = this.gameState.players[scene.localUser.uid];
             if (!localPlayer) return;
@@ -2116,7 +2140,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 } else if (p.completedRoundThisHand) {
                     (p.laidDownCards || []).forEach((group, index) => {
                         if (this.validateHit(card, p.laidDownCards, index, p.currentRound)) {
-                            choices.push({ text: `HIT ${p.name.toUpperCase()}'S GROUP ${index + 1}`, action: "hit", data: { cardId: card.id, targetPlayerId: p.id, targetGroupIndex: index } });
+                            choices.push({ text: `${p.id === uid ? "YOUR" : `${p.name.toUpperCase()}'S`} ${this.describeGroup(p, index).name} (takes ${this.describeGroup(p, index).takes})`, action: "hit", data: { cardId: card.id, targetPlayerId: p.id, targetGroupIndex: index } });
                         }
                     });
                 }
@@ -2284,8 +2308,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                         hasLaidDown = true;
                         tableText += `<color=#FFFFFF>[${p.name.toUpperCase()}]</color> - Round ${p.currentRound}\n`;
                         p.laidDownCards.forEach((group, idx) => {
-                            const roundReqs = ROUNDS.find(r => r.id === p.currentRound)?.reqs;
-                            const groupReqType = roundReqs?.[idx]?.type; 
+                            const info = this.describeGroup(p, idx);
 
                             // Sort the group for better display
                             const sortedGroup = this.sortCardsForDisplay(group);
@@ -2296,7 +2319,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                                 const hexColor = this.getHexColor(c.color);
                                 return `<color=${hexColor}>${c.value}${c.color[0].toUpperCase()}</color>`;
                             }).join(' ');
-                            tableText += `  Group ${idx + 1} (${groupReqType}): ${cardsStr}\n`;
+                            tableText += `  ${info.name}: ${cardsStr}\n     <color=#80deea>${info.takes ? `ADD ${info.takes}` : "FULL"}</color>\n`;
                         });
                         tableText += "\n";
                     }
@@ -2346,7 +2369,11 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                     if (this.gameState.gameStarted && !this.gameState.winner) {
                         slice.statusText.text = isMyTurn ? "YOUR TURN" : "WAITING";
                         const notice = this.notice && Date.now() < this.notice.until ? this.notice.text : null;
-                        slice.selectionLabel.text = notice || (this.selectedCardIds.length > 0 ? `${this.selectedCardIds.length} Selected` : "");
+                        // Once their round is down: which of their cards fit a group on the table.
+                        const canHit = myTurnNow && this.gameState.turnState === TURN_STATE.AWAITING_PLAY_OR_DISCARD && localPlayer.completedRoundThisHand;
+                        const hittable = new Set(canHit ? localPlayer.hand.filter(c => this.targetChoices("hit", c).length).map(c => c.id) : []);
+                        const selectedFits = this.selectedCardIds.length === 1 && hittable.has(this.selectedCardIds[0]);
+                        slice.selectionLabel.text = notice || (this.selectedCardIds.length > 0 ? `${this.selectedCardIds.length} Selected${canHit && this.selectedCardIds.length === 1 && !selectedFits ? " (fits no group)" : ""}` : "");
                         slice.selectionLabel.SetStyles({ color: notice ? '#F44336' : 'white' });
 
                         slice.cardUIs.forEach(cardUI => cardUI.container.SetStyles({ display: 'none' }));
@@ -2355,7 +2382,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                             if (cardUI && card) {
                                 cardUI.cardId = card.id;
                                 const isSelected = this.selectedCardIds.includes(card.id);
-                                cardUI.label.text = this.getCardText(card);
+                                cardUI.label.text = this.getCardText(card) + (hittable.has(card.id) ? "\n+ HIT" : "");
                                 cardUI.container.SetStyles({
                                     display: 'flex',
                                     borderColor: isSelected ? '#4CAF50' : this.getCardColor(card),
@@ -2375,7 +2402,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                         
                         slice.layDownBtn.SetStyles({ display: canPlay && !localPlayer.completedRoundThisHand && this.selectedCardIds.length > 0 ? 'flex' : 'none' });
                         slice.hintBtn.SetStyles({ display: canPlay && !localPlayer.completedRoundThisHand ? 'flex' : 'none' });
-                        slice.hitBtn.SetStyles({ display: canPlay && localPlayer.completedRoundThisHand && this.selectedCardIds.length === 1 ? 'flex' : 'none' });
+                        slice.hitBtn.SetStyles({ display: selectedFits ? 'flex' : 'none' });
                         slice.discardBtn.SetStyles({ display: canPlay && this.selectedCardIds.length === 1 ? 'flex' : 'none' });
                         
                         const currentPlayer = players[this.gameState.currentPlayerId];
