@@ -234,6 +234,9 @@
         { id: 10, name: "Round 10: 1 set of 5 + 1 set of 3", reqs: [{type: 'set', count: 5}, {type: 'set', count: 3}] }
     ];
 
+    // The orders a player can show their own hand in (SORT on the hand panel).
+    const HAND_ORDERS = ['drawn', 'number', 'color'];
+
     const GAME_VARIATIONS = {
         STANDARD: 'STANDARD',
         ADVANCE_ALWAYS: 'ADVANCE_ALWAYS',
@@ -437,6 +440,7 @@
             this.targetList = null; // the open HIT or SKIP list (see openTargetList)
             this.notice = null; // a short message on the hand panel: { text, until }
             this.isMuted = false;
+            this.handOrder = HAND_ORDERS.includes(this.loadChoice("hand-order")) ? this.loadChoice("hand-order") : 'drawn';
             this.turnSoundOff = this.loadChoice("turn-sound") === "off"; // the turn notice still shows without its sound
             this.playersInitiallyLoaded = {};
             this.firstSyncDone = false;
@@ -793,6 +797,13 @@
                 this.handleHintClick();
             });
             const turnIndicatorBtn = await createBtn(hPanel, actionsRow, "WAITING...", "#444444", () => {});
+            const sortText = () => `SORT: ${this.handOrder.toUpperCase()}`;
+            const sortBtn = await createBtn(hPanel, actionsRow, sortText(), "#607D8B", () => {
+                this.handOrder = HAND_ORDERS[(HAND_ORDERS.indexOf(this.handOrder) + 1) % HAND_ORDERS.length];
+                this.saveChoice("hand-order", this.handOrder);
+                sortBtn.text = sortText();
+                this.updateUI();
+            });
             const turnSoundText = () => this.turnSoundOff ? "TURN SOUND: OFF" : "TURN SOUND: ON";
             const turnSoundBtn = await createBtn(hPanel, actionsRow, turnSoundText(), "#607D8B", () => {
                 this.turnSoundOff = !this.turnSoundOff;
@@ -816,8 +827,9 @@
                 });
                 const cardLabel = hPanel.CreateLabel("", cardContainer); await cardLabel.Async();
                 cardLabel.SetStyles({ backgroundColor: 'rgba(0,0,0,0)', width: '100%', height: '100%', color: '#000000', fontSize: '30px', fontWeight: 'bold', textAlign: 'center' });
-                cardContainer.OnClick(() => this.onCardClick(i));
-                cardUIs.push({ container: cardContainer, label: cardLabel });
+                const cardUI = { container: cardContainer, label: cardLabel, cardId: null }; // cardId: the card it shows
+                cardContainer.OnClick(() => this.onCardClick(cardUI.cardId));
+                cardUIs.push(cardUI);
             }
 
             // Hit Modal
@@ -1125,6 +1137,16 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 }
                 return 0; // Maintain relative order for same type (e.g., multiple wilds)
             });
+        }
+
+        // The local player's hand in the order they chose. Only what they see: the saved hand keeps its order.
+        shownHand(hand) {
+            if (this.handOrder === 'drawn') return hand;
+            const sorted = this.sortCardsForDisplay(hand);
+            if (this.handOrder === 'number') return sorted;
+            const colors = ['red', 'blue', 'green', 'yellow'];
+            const rank = c => c.type === 'number' ? colors.indexOf(c.color) : c.type === 'skip' ? 4 : 5;
+            return sorted.sort((a, b) => rank(a) - rank(b)); // (numbers stay in order within each colour)
         }
 
         // CLAIM HOST: the space owner and admins can always claim. Anyone else can claim when the host
@@ -2069,11 +2091,11 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
 
         triggerSound(state, name) { state._triggerSound = name; }
 
-        onCardClick(index) {
+        onCardClick(cardId) {
             if (!this.gameState || this.isConfirmationDialogOpen) return;
             const localPlayer = this.gameState.players[scene.localUser.uid];
             if (!localPlayer || !localPlayer.hand) return;
-            const card = localPlayer.hand[index];
+            const card = localPlayer.hand.find(c => c.id === cardId);
             if (!card) return;
 
             const idx = this.selectedCardIds.indexOf(card.id);
@@ -2328,9 +2350,10 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                         slice.selectionLabel.SetStyles({ color: notice ? '#F44336' : 'white' });
 
                         slice.cardUIs.forEach(cardUI => cardUI.container.SetStyles({ display: 'none' }));
-                        localPlayer.hand.forEach((card, idx) => {
+                        this.shownHand(localPlayer.hand).forEach((card, idx) => {
                             const cardUI = slice.cardUIs[idx];
                             if (cardUI && card) {
+                                cardUI.cardId = card.id;
                                 const isSelected = this.selectedCardIds.includes(card.id);
                                 cardUI.label.text = this.getCardText(card);
                                 cardUI.container.SetStyles({
