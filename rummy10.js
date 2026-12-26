@@ -437,6 +437,7 @@
             this.targetList = null; // the open HIT or SKIP list (see openTargetList)
             this.notice = null; // a short message on the hand panel: { text, until }
             this.isMuted = false;
+            this.turnSoundOff = this.loadChoice("turn-sound") === "off"; // the turn notice still shows without its sound
             this.playersInitiallyLoaded = {};
             this.firstSyncDone = false;
 
@@ -463,6 +464,14 @@
             if (isNaN(this.params.soundFar)) this.params.soundFar = 10;
             if (isNaN(this.params.cullDistance)) this.params.cullDistance = 20;
             this.stateKey = this.params.instance;
+        }
+
+        // Personal choices (the turn sound, the hand's order), kept on this device.
+        loadChoice(name) {
+            try { return window.localStorage.getItem(`rummy10-${name}`); } catch (e) { return null; }
+        }
+        saveChoice(name, value) {
+            try { window.localStorage.setItem(`rummy10-${name}`, value); } catch (e) { }
         }
 
         wrapText(text, maxChars = 19) {
@@ -523,7 +532,8 @@
             this.playLocalSound(sound.file);
         }
 
-        playLocalSound(soundFile) {
+        // anyDistance: a sound for the local player alone, heard also away from the table.
+        playLocalSound(soundFile, anyDistance = false) {
             if (this.isMuted) return;
             const now = Date.now();
             this.audioTracker = this.audioTracker || {};
@@ -540,7 +550,8 @@
                 "draw_card": "sfx/draw.ogg",
                 "meld": "sfx/meld.ogg",
                 "win": "sfx/win.ogg",
-                "pass": "sfx/pass.ogg"
+                "pass": "sfx/pass.ogg",
+                "your_turn": "ding ding.ogg"
             };
             let file = soundMap[soundFile];
             if (Array.isArray(file)) file = file[Math.floor(Math.random() * file.length)];
@@ -553,10 +564,31 @@
             const audio = new Audio(url);
             audio.crossOrigin = "anonymous";
             // Quieter the further you are from the table (see distanceGain)
-            const volume = this.params.volume * distanceGain(this.parseVector3(this.params.position), this.params.soundNear, this.params.soundFar);
+            const volume = this.params.volume * (anyDistance ? 1 : distanceGain(this.parseVector3(this.params.position), this.params.soundNear, this.params.soundFar));
             if (!(volume > 0.005)) return;
             audio.volume = Math.min(1, volume);
             audio.play().catch(e => this.log("Audio play failed: " + e.message));
+        }
+
+        // A notification from the app for the local player alone. Apps without it, and Play mode, show nothing.
+        toast(text) {
+            try {
+                if (typeof scene.ShowToast === 'function') Promise.resolve(scene.ShowToast(text, { timeout: 5 })).catch(e => this.log("Toast failed:", e));
+            } catch (e) { this.log("Toast failed:", e); }
+        }
+
+        // After any change to the game: tells the local player, once per turn, that it's their turn. The
+        // table needn't be built (they may have walked off).
+        noticeTurn() {
+            const g = this.gameState;
+            const uid = scene.localUser && scene.localUser.uid;
+            if (!g || !uid || !g.gameStarted || g.winner || g.currentPlayerId !== uid) return;
+            const turn = `${g.gameNo || 0}|${g.turnNo || 0}`;
+            if (this._noticedTurn === turn) return;
+            this._noticedTurn = turn;
+            if (g.turnState !== TURN_STATE.AWAITING_DRAW) return; // already under way
+            this.toast("Rummy 10: it's your turn!");
+            if (!this.turnSoundOff) this.playLocalSound("your_turn", true);
         }
 
         async init() {
@@ -761,6 +793,12 @@
                 this.handleHintClick();
             });
             const turnIndicatorBtn = await createBtn(hPanel, actionsRow, "WAITING...", "#444444", () => {});
+            const turnSoundText = () => this.turnSoundOff ? "TURN SOUND: OFF" : "TURN SOUND: ON";
+            const turnSoundBtn = await createBtn(hPanel, actionsRow, turnSoundText(), "#607D8B", () => {
+                this.turnSoundOff = !this.turnSoundOff;
+                this.saveChoice("turn-sound", this.turnSoundOff ? "off" : "on");
+                turnSoundBtn.text = turnSoundText();
+            });
 
             const cardsScroll = hPanel.CreateScrollView(hRoot); await cardsScroll.Async();
             cardsScroll.SetStyles({ width: '100%', height: '700px', backgroundColor: 'rgba(0, 0, 0, 0)', marginBottom: '10px', overflow: 'scroll' });
@@ -1229,6 +1267,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                 }
             }
             this.noteTimers();
+            this.noticeTurn();
             this.updateUI();
         }
 
@@ -1272,6 +1311,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             // Not sync(): the room's copy is still the old one until our write comes back, so that put the
             // host back a step for a moment and played the previous sound again.
             this.noteTimers();
+            this.noticeTurn();
             this.updateUI();
         }
 
@@ -2146,6 +2186,11 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
             this.selectedCardIds = this.selectedCardIds.filter(id => held.some(c => c.id === id));
             this.checkTargetList();
 
+            // The central panel says so too, on this player's own copy of it.
+            const myTurnNow = isPlaying && isMyTurn && this.gameState.gameStarted && !this.gameState.winner;
+            this.ui.titleLabel.text = myTurnNow ? "YOUR TURN!" : "RUMMY 10";
+            this.ui.titleLabel.SetStyles({ color: myTurnNow ? '#4CAF50' : 'white' });
+
             const queue = this.gameState.queue || [];
             const isQueued = queue.some(q => q.id === localUid);
             this.ui.joinBtn.SetStyles({ display: isPlaying || isQueued ? 'none' : 'flex' });
@@ -2275,7 +2320,7 @@ When someone goes out, everyone else counts the points left in their hand. (Lowe
                         slice.statusText.text = this.gameState.gameStarted && !this.gameState.winner ? (isMyTurn ? "YOUR TURN" : "WAITING") : "";
                         continue;
                     }
-                    slice.hRoot.SetStyles({ display: 'flex' });
+                    slice.hRoot.SetStyles({ display: 'flex', borderColor: myTurnNow ? '#4CAF50' : 'rgba(102, 102, 102, 1)' });
                     if (this.gameState.gameStarted && !this.gameState.winner) {
                         slice.statusText.text = isMyTurn ? "YOUR TURN" : "WAITING";
                         const notice = this.notice && Date.now() < this.notice.until ? this.notice.text : null;
